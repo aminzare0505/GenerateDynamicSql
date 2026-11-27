@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="GenerateDynamicSql/GenerateDynamicSql.csproj" />
+  <Project Path="GenerateDynamicSqlTest/GenerateDynamicSqlTest.csproj" />
+</Solution>

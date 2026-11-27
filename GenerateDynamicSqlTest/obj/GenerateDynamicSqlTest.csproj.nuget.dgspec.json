@@ -1,0 +1,164 @@
+{
+  "format": 1,
+  "restore": {
+    "H:\\AiProjects\\GenerateDynamicSqlQuery\\GenerateDynamicSqlTest\\GenerateDynamicSqlTest.csproj": {}
+  },
+  "projects": {
+    "H:\\AiProjects\\GenerateDynamicSqlQuery\\GenerateDynamicSqlTest\\GenerateDynamicSqlTest.csproj": {
+      "version": "1.0.0",
+      "restore": {
+        "projectUniqueName": "H:\\AiProjects\\GenerateDynamicSqlQuery\\GenerateDynamicSqlTest\\GenerateDynamicSqlTest.csproj",
+        "projectName": "GenerateDynamicSqlTest",
+        "projectPath": "H:\\AiProjects\\GenerateDynamicSqlQuery\\GenerateDynamicSqlTest\\GenerateDynamicSqlTest.csproj",
+        "packagesPath": "C:\\Users\\Amin\\.nuget\\packages\\",
+        "outputPath": "H:\\AiProjects\\GenerateDynamicSqlQuery\\GenerateDynamicSqlTest\\obj\\",
+        "projectStyle": "PackageReference",
+        "fallbackFolders": [
+          "C:\\Program Files (x86)\\Microsoft Visual Studio\\Shared\\NuGetPackages"
+        ],
+        "configFilePaths": [
+          "C:\\Users\\Amin\\AppData\\Roaming\\NuGet\\NuGet.Config",
+          "C:\\Program Files (x86)\\NuGet\\Config\\Microsoft.VisualStudio.FallbackLocation.config",
+          "C:\\Program Files (x86)\\NuGet\\Config\\Microsoft.VisualStudio.Offline.config"
+        ],
+        "originalTargetFrameworks": [
+          "net8.0"
+        ],
+        "sources": {
+          "C:\\Program Files (x86)\\Microsoft SDKs\\NuGetPackages\\": {},
+          "C:\\Program Files\\dotnet\\library-packs": {},
+          "https://api.nuget.org/v3/index.json": {},
+          "https://mirror-nuget.runflare.com/v3/index.json": {},
+          "https://mirror.abrha.net/repository/nuget/index.json": {},
+          "https://mirror2.chabokan.net/nuget/v3/index.json": {},
+          "https://nuget.devneeds.ir/repository/nuget/index.json": {},
+          "https://nuget.iranserver.com/repository/nuget/index.json": {}
+        },
+        "frameworks": {
+          "net8.0": {
+            "framework": "net8.0",
+            "targetAlias": "net8.0",
+            "projectReferences": {
+              "H:\\AiProjects\\GenerateDynamicSqlQuery\\GenerateDynamicSql\\GenerateDynamicSql.csproj": {
+                "projectPath": "H:\\AiProjects\\GenerateDynamicSqlQuery\\GenerateDynamicSql\\GenerateDynamicSql.csproj"
+              }
+            }
+          }
+        },
+        "warningProperties": {
+          "warnAsError": [
+            "NU1605"
+          ]
+        },
+        "restoreAuditProperties": {
+          "enableAudit": "true",
+          "auditLevel": "low",
+          "auditMode": "direct"
+        },
+        "SdkAnalysisLevel": "11.0.100"
+      },
+      "frameworks": {
+        "net8.0": {
+          "framework": "net8.0",
+          "targetAlias": "net8.0",
+          "imports": [
+            "net461",
+            "net462",
+            "net47",
+            "net471",
+            "net472",
+            "net48",
+            "net481"
+          ],
+          "assetTargetFallback": true,
+          "warn": true,
+          "frameworkReferences": {
+            "Microsoft.NETCore.App": {
+              "privateAssets": "all"
+            }
+          },
+          "runtimeIdentifierGraphPath": "C:\\Program Files\\dotnet\\sdk\\11.0.100/PortableRuntimeIdentifierGraph.json"
+        }
+      }
+    },
+    "H:\\AiProjects\\GenerateDynamicSqlQuery\\GenerateDynamicSql\\GenerateDynamicSql.csproj": {
+      "version": "1.0.0",
+      "restore": {
+        "projectUniqueName": "H:\\AiProjects\\GenerateDynamicSqlQuery\\GenerateDynamicSql\\GenerateDynamicSql.csproj",
+        "projectName": "GenerateDynamicSql",
+        "projectPath": "H:\\AiProjects\\GenerateDynamicSqlQuery\\GenerateDynamicSql\\GenerateDynamicSql.csproj",
+        "packagesPath": "C:\\Users\\Amin\\.nuget\\packages\\",
+        "outputPath": "H:\\AiProjects\\GenerateDynamicSqlQuery\\GenerateDynamicSql\\obj\\",
+        "projectStyle": "PackageReference",
+        "fallbackFolders": [
+          "C:\\Program Files (x86)\\Microsoft Visual Studio\\Shared\\NuGetPackages"
+        ],
+        "configFilePaths": [
+          "C:\\Users\\Amin\\AppData\\Roaming\\NuGet\\NuGet.Config",
+          "C:\\Program Files (x86)\\NuGet\\Config\\Microsoft.VisualStudio.FallbackLocation.config",
+          "C:\\Program Files (x86)\\NuGet\\Config\\Microsoft.VisualStudio.Offline.config"
+        ],
+        "originalTargetFrameworks": [
+          "net8.0"
+        ],
+        "sources": {
+          "C:\\Program Files (x86)\\Microsoft SDKs\\NuGetPackages\\": {},
+          "C:\\Program Files\\dotnet\\library-packs": {},
+          "https://api.nuget.org/v3/index.json": {},
+          "https://mirror-nuget.runflare.com/v3/index.json": {},
+          "https://mirror.abrha.net/repository/nuget/index.json": {},
+          "https://mirror2.chabokan.net/nuget/v3/index.json": {},
+          "https://nuget.devneeds.ir/repository/nuget/index.json": {},
+          "https://nuget.iranserver.com/repository/nuget/index.json": {}
+        },
+        "frameworks": {
+          "net8.0": {
+            "framework": "net8.0",
+            "targetAlias": "net8.0",
+            "projectReferences": {}
+          }
+        },
+        "warningProperties": {
+          "warnAsError": [
+            "NU1605"
+          ]
+        },
+        "restoreAuditProperties": {
+          "enableAudit": "true",
+          "auditLevel": "low",
+          "auditMode": "direct"
+        },
+        "SdkAnalysisLevel": "11.0.100"
+      },
+      "frameworks": {
+        "net8.0": {
+          "framework": "net8.0",
+          "targetAlias": "net8.0",
+          "dependencies": {
+            "Microsoft.SqlServer.TransactSql.ScriptDom": {
+              "target": "Package",
+              "version": "[180.154.0, )"
+            }
+          },
+          "imports": [
+            "net461",
+            "net462",
+            "net47",
+            "net471",
+            "net472",
+            "net48",
+            "net481"
+          ],
+          "assetTargetFallback": true,
+          "warn": true,
+          "frameworkReferences": {
+            "Microsoft.NETCore.App": {
+              "privateAssets": "all"
+            }
+          },
+          "runtimeIdentifierGraphPath": "C:\\Program Files\\dotnet\\sdk\\11.0.100/PortableRuntimeIdentifierGraph.json"
+        }
+      }
+    }
+  }
+}
