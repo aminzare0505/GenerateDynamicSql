@@ -4,7 +4,7 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 
-namespace GenerateDynamicSql.Models
+namespace GenerateDynamicSql.Models.TemporaryTableAnalysis
 {
     /// <summary>
     /// Defines the types of temporary table lifecycle events.
@@ -62,5 +62,10 @@ namespace GenerateDynamicSql.Models
         /// </summary>
         public SqlTemporaryTableOperationType OperationType { get; init; }
             = SqlTemporaryTableOperationType.Unknown;
+        /// <summary>
+        /// Gets the role of the temporary table in the SQL statement.
+        /// </summary>
+        public SqlTemporaryTableReferenceRole Role { get; init; }
+            = SqlTemporaryTableReferenceRole.Unknown;
     }
 }

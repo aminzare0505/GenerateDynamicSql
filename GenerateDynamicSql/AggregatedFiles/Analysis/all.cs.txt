@@ -1,0 +1,17 @@
+Combined files for .cs
+
+
+===== FILE: Analysis/SqlTextHelper.cs =====
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+
+namespace GenerateDynamicSql.Analysis
+    {
+    internal class SqlTextHelper
+        {
+        }
+    }

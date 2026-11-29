@@ -4,7 +4,7 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 
-namespace GenerateDynamicSql.Models
+namespace GenerateDynamicSql.Models.TemporaryTableAnalysis
 {
     /// <summary>
     /// Defines the types of temporary table lifecycle issues.

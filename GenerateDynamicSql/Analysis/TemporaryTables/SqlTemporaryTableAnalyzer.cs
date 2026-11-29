@@ -1,4 +1,5 @@
-﻿using GenerateDynamicSql.Models;
+﻿using GenerateDynamicSql.Models.TemporaryTableAnalysis;
+using GenerateDynamicSql.Models.TemporaryTableAnalysis.Results;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 
 namespace GenerateDynamicSql.Analysis.TemporaryTables;
@@ -96,6 +97,25 @@ public sealed class SqlTemporaryTableAnalyzer
                 _currentOperation = previousOperation;
             }
         }
+        /// <summary>
+        /// Visits a query specification and identifies its operation as SELECT.
+        /// </summary>
+        /// <param name="node">The query specification being visited.</param>
+        public override void ExplicitVisit(QuerySpecification node)
+        {
+            var previousOperation = _currentOperation;
+
+            try
+            {
+                _currentOperation = SqlTemporaryTableOperationType.Select;
+
+                base.ExplicitVisit(node);
+            }
+            finally
+            {
+                _currentOperation = previousOperation;
+            }
+        }
         //public override void ExplicitVisit(SelectStatement node)
         //{
         //    var previousOperation = _currentOperation;
@@ -137,44 +157,47 @@ public sealed class SqlTemporaryTableAnalyzer
         /// <param name="eventType">The lifecycle event type.</param>
         /// <param name="fragment">The AST fragment associated with the event.</param>
         /// <param name="isIfExists">Indicates whether the statement uses IF EXISTS.</param>
-     private void AddEvent(
-        string name,
-        SqlTemporaryTableEventType eventType,
-    TSqlFragment fragment,
-    bool isIfExists = false,
-    SqlTemporaryTableOperationType operationType =
-        SqlTemporaryTableOperationType.Unknown)
-{
-    Events.Add(new SqlTemporaryTableEvent
-    {
-            TableName = name,
-        EventType = eventType,
-        StartOffset = fragment.StartOffset,
-        FragmentLength = fragment.FragmentLength,
-        IsIfExists = isIfExists,
-        OperationType = operationType
-        });
-}
-    //private void AddEvent(
-    //    string name,
-    //    SqlTemporaryTableEventType eventType,
-    //    TSqlFragment fragment,
-    //    bool isIfExists = false)
-    //{
-    //    Events.Add(new SqlTemporaryTableEvent
-    //    {
-    //        TableName = name,
-    //        EventType = eventType,
-    //        StartOffset = fragment.StartOffset,
-    //        FragmentLength = fragment.FragmentLength,
-    //        IsIfExists = isIfExists
-    //    });
-    //}
-    /// <summary>
-    /// Processes CREATE TABLE statements.
-    /// </summary>
-    /// <param name="node">The CREATE TABLE statement.</param>
-    public override void ExplicitVisit(CreateTableStatement node)
+        private void AddEvent(
+       string name,
+       SqlTemporaryTableEventType eventType,
+       TSqlFragment fragment,
+       bool isIfExists = false,
+       SqlTemporaryTableOperationType operationType =
+           SqlTemporaryTableOperationType.Unknown,
+       SqlTemporaryTableReferenceRole role =
+           SqlTemporaryTableReferenceRole.Unknown)
+        {
+            Events.Add(new SqlTemporaryTableEvent
+            {
+                TableName = name,
+                EventType = eventType,
+                StartOffset = fragment.StartOffset,
+                FragmentLength = fragment.FragmentLength,
+                IsIfExists = isIfExists,
+                OperationType = operationType,
+                Role = role
+            });
+        }
+        //private void AddEvent(
+        //    string name,
+        //    SqlTemporaryTableEventType eventType,
+        //    TSqlFragment fragment,
+        //    bool isIfExists = false)
+        //{
+        //    Events.Add(new SqlTemporaryTableEvent
+        //    {
+        //        TableName = name,
+        //        EventType = eventType,
+        //        StartOffset = fragment.StartOffset,
+        //        FragmentLength = fragment.FragmentLength,
+        //        IsIfExists = isIfExists
+        //    });
+        //}
+        /// <summary>
+        /// Processes CREATE TABLE statements.
+        /// </summary>
+        /// <param name="node">The CREATE TABLE statement.</param>
+        public override void ExplicitVisit(CreateTableStatement node)
         {
             if (node.SchemaObjectName != null)
             {
@@ -212,13 +235,13 @@ public sealed class SqlTemporaryTableAnalyzer
                     table.ReferenceCount++;
                     _registeredReferenceOffsets.Add(namedTable.StartOffset);
                     AddEvent(
-                        name,
-                        SqlTemporaryTableEventType.Reference,
-                        namedTable,
-                        operationType: SqlTemporaryTableOperationType.Insert);
+    name,
+    SqlTemporaryTableEventType.Reference,
+    namedTable,
+    operationType: SqlTemporaryTableOperationType.Insert,
+    role: SqlTemporaryTableReferenceRole.Target);
                 }
             }
-
             base.ExplicitVisit(node);
         }
         //public override void ExplicitVisit(CreateTableStatement node)
@@ -264,32 +287,42 @@ public sealed class SqlTemporaryTableAnalyzer
             base.ExplicitVisit(node);
         }
         /// <summary>
-        /// Visits the SELECT source of an INSERT statement.
+        /// Visits a SELECT-based INSERT source and identifies referenced tables as sources.
         /// </summary>
         /// <param name="node">The SELECT insert source being visited.</param>
         public override void ExplicitVisit(SelectInsertSource node)
         {
             var previousOperation = _currentOperation;
+            var previousRole = _currentRole;
 
             try
             {
                 _currentOperation = SqlTemporaryTableOperationType.Select;
+                _currentRole = SqlTemporaryTableReferenceRole.Source;
 
                 base.ExplicitVisit(node);
             }
             finally
             {
                 _currentOperation = previousOperation;
+                _currentRole = previousRole;
             }
         }
-         
+
         /// <summary>
         /// Visits an UPDATE statement and registers its temporary table target.
         /// </summary>
         /// <param name="node">The UPDATE statement being visited.</param>
         public override void ExplicitVisit(UpdateStatement node)
         {
-            var targetTable = ResolveModificationTarget(
+            var previousOperation = _currentOperation;
+            var previousRole = _currentRole;
+
+            try
+            {
+                _currentOperation = SqlTemporaryTableOperationType.Update;
+                _currentRole = SqlTemporaryTableReferenceRole.Source;
+                var targetTable = ResolveModificationTarget(
      node.UpdateSpecification?.Target,
      node.UpdateSpecification?.FromClause); 
             
@@ -304,14 +337,21 @@ public sealed class SqlTemporaryTableAnalyzer
                     table.ReferenceCount++;
 
                     AddEvent(
-                        name,
-                        SqlTemporaryTableEventType.Reference,
-                        targetTable,
-                        operationType: SqlTemporaryTableOperationType.Update);
+     name,
+     SqlTemporaryTableEventType.Reference,
+     targetTable,
+     operationType: SqlTemporaryTableOperationType.Update,
+     role: SqlTemporaryTableReferenceRole.Target);
                 }
             }
 
             base.ExplicitVisit(node);
+            }
+            finally
+            {
+                _currentOperation = previousOperation;
+                _currentRole = previousRole;
+            }
         }
         /// <summary>
         /// Visits a DELETE statement and registers its temporary table target.
@@ -319,7 +359,14 @@ public sealed class SqlTemporaryTableAnalyzer
         /// <param name="node">The DELETE statement being visited.</param>
         public override void ExplicitVisit(DeleteStatement node)
         {
-            var targetTable = ResolveModificationTarget(
+            var previousOperation = _currentOperation;
+            var previousRole = _currentRole;
+
+            try
+            {
+                _currentOperation = SqlTemporaryTableOperationType.Delete;
+                _currentRole = SqlTemporaryTableReferenceRole.Source;
+                var targetTable = ResolveModificationTarget(
                 node.DeleteSpecification?.Target,
                 node.DeleteSpecification?.FromClause);
 
@@ -334,22 +381,30 @@ public sealed class SqlTemporaryTableAnalyzer
                     table.ReferenceCount++;
 
                     AddEvent(
-                        name,
-                        SqlTemporaryTableEventType.Reference,
-                        targetTable,
-                        operationType: SqlTemporaryTableOperationType.Delete);
+      name,
+      SqlTemporaryTableEventType.Reference,
+      targetTable,
+      operationType: SqlTemporaryTableOperationType.Delete,
+      role: SqlTemporaryTableReferenceRole.Target);
                 }
             }
 
             base.ExplicitVisit(node);
+            }
+            finally
+            {
+                _currentOperation = previousOperation;
+                _currentRole = previousRole;
+            }
         }
         /// <summary>
-        /// Visits a MERGE statement and registers its temporary table target.
+        /// Visits a MERGE statement and registers its temporary table target and source.
         /// </summary>
         /// <param name="node">The MERGE statement being visited.</param>
         public override void ExplicitVisit(MergeStatement node)
         {
             var previousOperation = _currentOperation;
+            var previousRole = _currentRole;
 
             try
             {
@@ -371,15 +426,19 @@ public sealed class SqlTemporaryTableAnalyzer
                             name,
                             SqlTemporaryTableEventType.Reference,
                             targetTable,
-                            operationType: SqlTemporaryTableOperationType.Merge);
+                            operationType: SqlTemporaryTableOperationType.Merge,
+                            role: SqlTemporaryTableReferenceRole.Target);
                     }
                 }
+
+                _currentRole = SqlTemporaryTableReferenceRole.Source;
 
                 base.ExplicitVisit(node);
             }
             finally
             {
                 _currentOperation = previousOperation;
+                _currentRole = previousRole;
             }
         }
         /// <summary>
@@ -504,13 +563,16 @@ public sealed class SqlTemporaryTableAnalyzer
      name,
      SqlTemporaryTableEventType.Reference,
      node,
-     operationType: _currentOperation);
+     operationType: _currentOperation,
+     role: _currentRole);
             }
 
             base.ExplicitVisit(node);
         }
         private SqlTemporaryTableOperationType _currentOperation =
     SqlTemporaryTableOperationType.Unknown;
+        private SqlTemporaryTableReferenceRole _currentRole =
+    SqlTemporaryTableReferenceRole.Unknown;
         private readonly HashSet<int> _registeredReferenceOffsets = new();
         /// <summary>
         /// Gets or creates the state associated with a temporary table.

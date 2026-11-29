@@ -4,7 +4,7 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 
-namespace GenerateDynamicSql.Models
+namespace GenerateDynamicSql.Models.TemporaryTableAnalysis.Results
 {
     /// <summary>
     /// Contains the results of temporary table lifecycle analysis.

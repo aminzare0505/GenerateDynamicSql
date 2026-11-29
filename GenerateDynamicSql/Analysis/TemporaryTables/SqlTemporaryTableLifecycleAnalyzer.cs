@@ -1,4 +1,5 @@
-﻿using GenerateDynamicSql.Models;
+﻿using GenerateDynamicSql.Models.TemporaryTableAnalysis;
+using GenerateDynamicSql.Models.TemporaryTableAnalysis.Results;
 using System;
 using System.Collections.Generic;
 using System.Linq;

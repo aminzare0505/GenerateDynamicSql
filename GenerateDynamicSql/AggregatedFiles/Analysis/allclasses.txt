@@ -1,0 +1,17 @@
+Classes and types declared in this project directory
+
+FILE: Analysis/SqlTextHelper.cs
+- class: SqlTextHelper
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+
+namespace GenerateDynamicSql.Analysis
+    {
+    internal class SqlTextHelper
+        {
+        }
+    }
+
