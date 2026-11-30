@@ -10,4 +10,8 @@
     <PackageReference Include="Microsoft.SqlServer.TransactSql.ScriptDom" Version="180.154.0" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Folder Include="Analysis\Join\" />
+  </ItemGroup>
+
 </Project>

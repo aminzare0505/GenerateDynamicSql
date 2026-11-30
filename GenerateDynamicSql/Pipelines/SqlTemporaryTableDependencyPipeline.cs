@@ -22,6 +22,7 @@ namespace GenerateDynamicSql.Pipelines
         private readonly SqlTemporaryTableAnalyzer _tableAnalyzer;
         private readonly SqlTemporaryTableUsageAnalyzer _usageAnalyzer;
         private readonly SqlTemporaryTableLifecycleAnalyzer _lifecycleAnalyzer;
+        private readonly SqlTemporaryTableReportBuilder _reportBuilder;
         /// <summary>
         /// Initializes a new instance of the pipeline.
         /// </summary>
@@ -33,6 +34,7 @@ namespace GenerateDynamicSql.Pipelines
             _tableAnalyzer = new SqlTemporaryTableAnalyzer();
             _usageAnalyzer = new SqlTemporaryTableUsageAnalyzer();
             _lifecycleAnalyzer = new SqlTemporaryTableLifecycleAnalyzer();
+            _reportBuilder = new SqlTemporaryTableReportBuilder();
         }
 
         /// <summary>
@@ -57,13 +59,22 @@ namespace GenerateDynamicSql.Pipelines
             // Step 3: Sort dependencies and detect cycles.
             var sortingResult = _sorter.Sort(graph);
 
+            var report = _reportBuilder.Build(
+     tableAnalysis,
+     analysisResult,
+     graph,
+     usageResult,
+     lifecycleResult,
+     sortingResult);
+
             return new SqlTemporaryTableDependencyPipelineResult
             {
                 Analysis = analysisResult,
                 Graph = graph,
                 Sorting = sortingResult,
                 Usage = usageResult,
-                Lifecycle = lifecycleResult
+                Lifecycle = lifecycleResult,
+                Report = report
             };
         }
     }

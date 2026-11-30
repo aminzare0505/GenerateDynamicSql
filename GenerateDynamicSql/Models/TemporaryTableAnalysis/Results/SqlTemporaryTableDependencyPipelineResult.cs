@@ -39,6 +39,10 @@ namespace GenerateDynamicSql.Models.TemporaryTableAnalysis.Results
         /// Gets the temporary table lifecycle analysis result.
         /// </summary>
         public required SqlTemporaryTableLifecycleResult Lifecycle { get; init; }
+        /// <summary>
+        /// Gets the consolidated temporary table analysis report.
+        /// </summary>
+        public required SqlTemporaryTableReport Report { get; init; }
 
     }
 }
