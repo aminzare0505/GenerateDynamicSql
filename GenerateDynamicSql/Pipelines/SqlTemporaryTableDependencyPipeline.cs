@@ -1,5 +1,6 @@
 ﻿using GenerateDynamicSql.Analysis.TemporaryTables;
-using GenerateDynamicSql.Models.TemporaryTableAnalysis.Results;
+using GenerateDynamicSql.Builders;
+using GenerateDynamicSql.Models.Results.TemporaryTable;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using System;
 using System.Collections.Generic;

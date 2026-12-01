@@ -4,7 +4,7 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 
-namespace GenerateDynamicSql.Models.TemporaryTableAnalysis.Results
+namespace GenerateDynamicSql.Models.Results.TemporaryTable
 {
     /// <summary>
     /// Represents the result of sorting temporary table dependencies.

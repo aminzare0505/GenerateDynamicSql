@@ -1,10 +1,11 @@
-﻿using System;
+﻿using GenerateDynamicSql.Models.TemporaryTableAnalysis;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 
-namespace GenerateDynamicSql.Models.TemporaryTableAnalysis.Results
+namespace GenerateDynamicSql.Models.Results.TemporaryTable
 {
     /// <summary>
     /// Contains the results of temporary table lifecycle analysis.
