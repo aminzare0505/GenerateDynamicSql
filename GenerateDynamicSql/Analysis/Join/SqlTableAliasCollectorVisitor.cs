@@ -35,10 +35,22 @@ namespace GenerateDynamicSql.Analysis.Join
             }
             else
             {
-                var tableName = node.SchemaObject?.BaseIdentifier?.Value;
+                var identifiers = node.SchemaObject?.Identifiers;
 
-                if (!string.IsNullOrWhiteSpace(tableName))
-                    _aliases.Add(tableName);
+                if (identifiers == null || identifiers.Count == 0)
+                    return;
+
+                // Add base table name.
+                _aliases.Add(identifiers[^1].Value);
+
+                // Add fully qualified table name.
+                if (identifiers.Count > 1)
+                {
+                    _aliases.Add(
+                        string.Join(
+                            ".",
+                            identifiers.Select(x => x.Value)));
+                }
             }
 
             base.ExplicitVisit(node);

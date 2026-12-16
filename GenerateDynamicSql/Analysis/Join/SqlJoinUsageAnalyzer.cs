@@ -66,9 +66,7 @@ namespace GenerateDynamicSql.Analysis.Join
                 }
             }
 
-            private void AnalyzeQuery(
-     QuerySpecification query,
-     IReadOnlyCollection<string> outerAliases)
+            private void AnalyzeQuery(QuerySpecification query, IReadOnlyCollection<string> outerAliases)
             {
                 if (query.FromClause == null)
                     return;
@@ -92,6 +90,8 @@ namespace GenerateDynamicSql.Analysis.Join
 
                     IReadOnlyList<string> referencedOuterAliases =
                         Array.Empty<string>();
+                    IReadOnlyList<string> tableIdentifiers =
+    Array.Empty<string>();
                     string? tableName;
                     var correlationAnalysisPerformed = false;
                     switch (join.SecondTableReference)
@@ -100,12 +100,22 @@ namespace GenerateDynamicSql.Analysis.Join
                             tableName = table.SchemaObject?.BaseIdentifier?.Value;
                             alias = table.Alias?.Value;
                             isDerivedTable = false;
+
+                            tableIdentifiers = table.SchemaObject?.Identifiers
+                                .Select(x => x.Value)
+                                .ToArray()
+                                ?? Array.Empty<string>();
+
                             break;
 
                         case QueryDerivedTable derivedTable:
                             alias = derivedTable.Alias?.Value;
                             tableName = alias;
                             isDerivedTable = true;
+
+                            tableIdentifiers = !string.IsNullOrWhiteSpace(alias)
+                                ? new[] { alias }
+                                : Array.Empty<string>();
 
                             var dependencyResult =
                                 derivedTableDependencyAnalyzer.Analyze(
@@ -134,9 +144,10 @@ namespace GenerateDynamicSql.Analysis.Join
                     query.FromClause?.Accept(aliasCollector);
 
                     var ownJoinUsage = new ColumnUsageVisitor(
-                        alias,
-                        tableName,
-                        aliasCollector.Aliases);
+     alias,
+     tableName,
+     aliasCollector.Aliases,
+     tableIdentifiers);
                     // SELECT
                     ownJoinUsage.CurrentClause = JoinUsageClause.Select;
                     AnalyzeSelect(query, ownJoinUsage);
@@ -337,6 +348,7 @@ namespace GenerateDynamicSql.Analysis.Join
         {
             private readonly string? _alias;
             private readonly string _tableName;
+            private readonly IReadOnlyList<string> _tableIdentifiers;
 
             private readonly Stack<HashSet<string>> _localAliasScopes = new();
 
@@ -350,12 +362,14 @@ namespace GenerateDynamicSql.Analysis.Join
             private readonly HashSet<string> _rootAliases;
 
             public ColumnUsageVisitor(
-                string? alias,
-                string tableName,
-                IReadOnlyCollection<string> rootAliases)
+     string? alias,
+     string tableName,
+     IReadOnlyCollection<string> rootAliases,
+     IReadOnlyList<string> tableIdentifiers)
             {
                 _alias = alias;
                 _tableName = tableName;
+                _tableIdentifiers = tableIdentifiers;
 
                 _rootAliases = new HashSet<string>(
                     rootAliases,
@@ -382,17 +396,61 @@ namespace GenerateDynamicSql.Analysis.Join
                     _localAliasScopes.Pop();
                 }
             }
-
             public override void ExplicitVisit(ColumnReferenceExpression node)
             {
                 var identifiers = node.MultiPartIdentifier?.Identifiers;
 
+                if (identifiers != null)
+                {
+                    Console.WriteLine(
+                        $"[COLUMN VISIT] " +
+                        $"Table={string.Join(".", _tableIdentifiers)} | " +
+                        $"Column={string.Join(".", identifiers.Select(x => x.Value))} | " +
+                        $"Clause={CurrentClause}");
+                } 
                 if (identifiers == null || identifiers.Count < 2)
                     return;
 
-                var qualifier = identifiers[identifiers.Count - 2].Value;
+                // All identifiers except the last one represent
+                // the table qualifier.
+                var qualifierParts = identifiers
+                    .Take(identifiers.Count - 1)
+                    .Select(x => x.Value)
+                    .ToArray();
 
-                if (!IsMatchingTable(qualifier))
+                var qualifier = string.Join(".", qualifierParts);
+
+                //-------------------------
+                if (identifiers != null &&
+    identifiers.Count == 2 &&
+    string.Equals(
+        identifiers[0].Value,
+        "Categories",
+        StringComparison.OrdinalIgnoreCase))
+                {
+                    var qualifierPartstest = identifiers
+                        .Take(identifiers.Count - 1)
+                        .Select(x => x.Value)
+                        .ToArray();
+
+                    var qualifiertest = string.Join(".", qualifierPartstest);
+
+                    var isMatching = IsMatchingTable(qualifierPartstest);
+                    var isVisible = IsVisibleAsTarget(qualifiertest);
+
+                    Console.WriteLine("========== AMBIGUOUS REFERENCE DEBUG ==========");
+                    Console.WriteLine($"Column: {string.Join(".", identifiers.Select(x => x.Value))}");
+                    Console.WriteLine($"Alias: {_alias ?? "NULL"}");
+                    Console.WriteLine($"TableName: {_tableName}");
+                    Console.WriteLine($"TableIdentifiers: {string.Join(".", _tableIdentifiers)}");
+                    Console.WriteLine($"RootAliases: {string.Join(", ", _rootAliases)}");
+                    Console.WriteLine($"Qualifier: {qualifiertest}");
+                    Console.WriteLine($"IsMatchingTable: {isMatching}");
+                    Console.WriteLine($"IsVisibleAsTarget: {isVisible}");
+                    Console.WriteLine("================================================");
+                }
+                //-------------------------
+                if (!IsMatchingTable(qualifierParts))
                     return;
 
                 if (!IsVisibleAsTarget(qualifier))
@@ -417,6 +475,7 @@ namespace GenerateDynamicSql.Analysis.Join
             public override void ExplicitVisit(SelectStarExpression node)
             {
                 var identifiers = node.Qualifier?.Identifiers;
+
                 if (identifiers == null || identifiers.Count == 0)
                 {
                     // An unqualified SELECT * only references tables
@@ -427,9 +486,13 @@ namespace GenerateDynamicSql.Analysis.Join
                     return;
                 }
 
-                var qualifier = identifiers[identifiers.Count - 1].Value;
+                var qualifierParts = identifiers
+                    .Select(x => x.Value)
+                    .ToArray();
 
-                if (IsMatchingTable(qualifier) &&
+                var qualifier = string.Join(".", qualifierParts);
+
+                if (IsMatchingTable(qualifierParts) &&
                     IsVisibleAsTarget(qualifier))
                 {
                     IsUsedInSelect = true;
@@ -454,19 +517,50 @@ namespace GenerateDynamicSql.Analysis.Join
                 return _rootAliases.Contains(qualifier);
             }
 
-            private bool IsMatchingTable(string qualifier)
+            private bool IsMatchingTable(
+    IReadOnlyList<string> qualifierParts)
             {
-                return
-                    (!string.IsNullOrWhiteSpace(_alias) &&
-                     string.Equals(
-                         qualifier,
-                         _alias,
-                         StringComparison.OrdinalIgnoreCase))
-                    ||
-                    string.Equals(
-                        qualifier,
-                        _tableName,
-                        StringComparison.OrdinalIgnoreCase);
+                if (qualifierParts.Count == 0)
+                    return false;
+
+                // Single-part references can refer to an alias
+                // or an unqualified table name.
+                if (qualifierParts.Count == 1)
+                {
+                    var qualifier = qualifierParts[0];
+
+                    return
+                        (!string.IsNullOrWhiteSpace(_alias) &&
+                         string.Equals(
+                             qualifier,
+                             _alias,
+                             StringComparison.OrdinalIgnoreCase))
+                        ||
+                        string.Equals(
+                            qualifier,
+                            _tableName,
+                            StringComparison.OrdinalIgnoreCase);
+                }
+
+                // Schema-qualified references must match
+                // the corresponding table identifiers.
+                if (_tableIdentifiers.Count < qualifierParts.Count)
+                    return false;
+
+                var offset = _tableIdentifiers.Count - qualifierParts.Count;
+
+                for (var i = 0; i < qualifierParts.Count; i++)
+                {
+                    if (!string.Equals(
+                            qualifierParts[i],
+                            _tableIdentifiers[offset + i],
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
             }
         }
 
