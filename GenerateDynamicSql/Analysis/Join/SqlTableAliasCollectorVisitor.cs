@@ -9,7 +9,9 @@ namespace GenerateDynamicSql.Analysis.Join
 {
 
     /// <summary>
-    /// Collects table aliases from named table references.
+    /// Collects exposed table names from named and derived table references.
+    /// Aliased tables contribute their alias only; unaliased named tables
+    /// contribute their base name and fully qualified name.
     /// </summary>
     public sealed class SqlTableAliasCollectorVisitor : TSqlFragmentVisitor
     {
@@ -37,19 +39,19 @@ namespace GenerateDynamicSql.Analysis.Join
             {
                 var identifiers = node.SchemaObject?.Identifiers;
 
-                if (identifiers == null || identifiers.Count == 0)
-                    return;
-
-                // Add base table name.
-                _aliases.Add(identifiers[^1].Value);
-
-                // Add fully qualified table name.
-                if (identifiers.Count > 1)
+                if (identifiers != null && identifiers.Count > 0)
                 {
-                    _aliases.Add(
-                        string.Join(
-                            ".",
-                            identifiers.Select(x => x.Value)));
+                    // Add base table name.
+                    _aliases.Add(identifiers[^1].Value);
+
+                    // Add fully qualified table name.
+                    if (identifiers.Count > 1)
+                    {
+                        _aliases.Add(
+                            string.Join(
+                                ".",
+                                identifiers.Select(x => x.Value)));
+                    }
                 }
             }
 
@@ -71,10 +73,21 @@ namespace GenerateDynamicSql.Analysis.Join
             // Do not traverse the inner query.
         }
     }
+
+    /// <summary>
+    /// Collects all query specifications from a SQL fragment.
+    /// </summary>
     public sealed class QuerySpecificationCollectorVisitor : TSqlFragmentVisitor
     {
+        /// <summary>
+        /// Gets the collected query specifications.
+        /// </summary>
         public List<QuerySpecification> Queries { get; } = new();
 
+        /// <summary>
+        /// Visits a query specification and continues into nested queries.
+        /// </summary>
+        /// <param name="node">The query specification node.</param>
         public override void ExplicitVisit(QuerySpecification node)
         {
             Queries.Add(node);

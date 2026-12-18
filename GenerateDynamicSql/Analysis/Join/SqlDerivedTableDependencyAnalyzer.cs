@@ -20,6 +20,9 @@ namespace GenerateDynamicSql.Analysis.Join
         /// <param name="derivedTable">The derived table to analyze.</param>
         /// <param name="outerAliases">Aliases available in the outer query.</param>
         /// <returns>Dependency information for the derived table.</returns>
+        /// <exception cref="ArgumentException">
+        /// Thrown when the derived table has no alias.
+        /// </exception>
         public SqlDerivedTableDependencyInfo Analyze(
             QueryDerivedTable derivedTable,
             IReadOnlyCollection<string> outerAliases)
@@ -38,7 +41,10 @@ namespace GenerateDynamicSql.Analysis.Join
 
             var visitor = new OuterAliasReferenceVisitor(outerAliases);
 
-            derivedTable.QueryExpression.Accept(visitor);
+            if (derivedTable.QueryExpression is not null)
+            {
+                derivedTable.QueryExpression.Accept(visitor);
+            }
 
             var references = visitor.ReferencedAliases
                 .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)

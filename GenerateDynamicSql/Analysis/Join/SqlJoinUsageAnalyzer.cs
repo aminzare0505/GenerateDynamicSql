@@ -10,6 +10,9 @@ namespace GenerateDynamicSql.Analysis.Join
     using GenerateDynamicSql.Models.Results.Join;
     using Microsoft.SqlServer.TransactSql.ScriptDom;
 
+    /// <summary>
+    /// Analyzes JOIN operations and their column usage in a SQL fragment.
+    /// </summary>
     public sealed class SqlJoinUsageAnalyzer
     {
         /// <summary>
@@ -30,269 +33,288 @@ namespace GenerateDynamicSql.Analysis.Join
             };
         }
 
-        private sealed class JoinQueryVisitor : TSqlFragmentVisitor
-        {
-            private readonly List<SqlJoinInfo> _joins = new();
-            private readonly Stack<HashSet<string>> _aliasScopes = new();
-            public IReadOnlyList<SqlJoinInfo> Joins => _joins;
-
-            public override void ExplicitVisit(QuerySpecification node)
+            private sealed class JoinQueryVisitor : TSqlFragmentVisitor
             {
-                var aliasCollector = new SqlTableAliasCollectorVisitor();
-
-                node.FromClause?.Accept(aliasCollector);
-
-                var localAliases = new HashSet<string>(
-                    aliasCollector.Aliases,
-                    StringComparer.OrdinalIgnoreCase);
-
-                var visibleAliases = new HashSet<string>(
-                    _aliasScopes.SelectMany(scope => scope),
-                    StringComparer.OrdinalIgnoreCase);
-
-                visibleAliases.UnionWith(localAliases);
-
-                _aliasScopes.Push(localAliases);
-
-                try
-                {
-                    AnalyzeQuery(node, visibleAliases);
-
-                    base.ExplicitVisit(node);
-                }
-                finally
-                {
-                    _aliasScopes.Pop();
-                }
-            }
-
-            private void AnalyzeQuery(QuerySpecification query, IReadOnlyCollection<string> outerAliases)
-            {
-                if (query.FromClause == null)
-                    return;
-
-                var joinVisitor = new JoinCollectorVisitor();
-                query.FromClause.Accept(joinVisitor);
-
-                var joins = joinVisitor.Joins;
-
-                
-
-                var derivedTableDependencyAnalyzer =
-                    new SqlDerivedTableDependencyAnalyzer();
-                foreach (var join in joins)
-                {
-
-                    
-                    string? alias;
-                    bool isDerivedTable;
-                    var isCorrelatedDerivedTable = false;
-
-                    IReadOnlyList<string> referencedOuterAliases =
-                        Array.Empty<string>();
-                    IReadOnlyList<string> tableIdentifiers =
-    Array.Empty<string>();
-                    string? tableName;
-                    var correlationAnalysisPerformed = false;
-                    switch (join.SecondTableReference)
+                private static readonly HashSet<string> AggregateFunctionNames =
+                    new(StringComparer.OrdinalIgnoreCase)
                     {
-                        case NamedTableReference table:
-                            tableName = table.SchemaObject?.BaseIdentifier?.Value;
-                            alias = table.Alias?.Value;
-                            isDerivedTable = false;
+                        "COUNT",
+                        "SUM",
+                        "AVG",
+                        "MIN",
+                        "MAX"
+                    };
 
-                            tableIdentifiers = table.SchemaObject?.Identifiers
-                                .Select(x => x.Value)
-                                .ToArray()
-                                ?? Array.Empty<string>();
+                private readonly List<SqlJoinInfo> _joins = new();
+                private readonly Stack<HashSet<string>> _aliasScopes = new();
+                private readonly SqlDerivedTableDependencyAnalyzer
+                    _derivedTableDependencyAnalyzer = new();
 
-                            break;
+                public IReadOnlyList<SqlJoinInfo> Joins => _joins;
 
-                        case QueryDerivedTable derivedTable:
-                            alias = derivedTable.Alias?.Value;
-                            tableName = alias;
-                            isDerivedTable = true;
-
-                            tableIdentifiers = !string.IsNullOrWhiteSpace(alias)
-                                ? new[] { alias }
-                                : Array.Empty<string>();
-
-                            var dependencyResult =
-                                derivedTableDependencyAnalyzer.Analyze(
-                                    derivedTable,
-                                    outerAliases);
-
-                            isCorrelatedDerivedTable =
-                                dependencyResult.IsCorrelated;
-
-                            referencedOuterAliases =
-                                dependencyResult.ReferencedOuterAliases;
-
-                            correlationAnalysisPerformed = true;
-                            break;
-
-                        default:
-                            continue;
-                    }
-
-                    if (string.IsNullOrWhiteSpace(tableName))
-                        continue;
-
-                    var joinType = GetJoinType(join);
-
+                public override void ExplicitVisit(QuerySpecification node)
+                {
                     var aliasCollector = new SqlTableAliasCollectorVisitor();
-                    query.FromClause?.Accept(aliasCollector);
 
-                    var ownJoinUsage = new ColumnUsageVisitor(
-     alias,
-     tableName,
-     aliasCollector.Aliases,
-     tableIdentifiers);
-                    // SELECT
-                    ownJoinUsage.CurrentClause = JoinUsageClause.Select;
-                    AnalyzeSelect(query, ownJoinUsage);
+                    node.FromClause?.Accept(aliasCollector);
 
-                    // WHERE
-                    ownJoinUsage.CurrentClause = JoinUsageClause.Where;
-                    AnalyzeFragment(query.WhereClause, ownJoinUsage);
+                    var localAliases = new HashSet<string>(
+                        aliasCollector.Aliases,
+                        StringComparer.OrdinalIgnoreCase);
 
-                    // GROUP BY
-                    ownJoinUsage.CurrentClause = JoinUsageClause.GroupBy;
-                    AnalyzeFragment(query.GroupByClause, ownJoinUsage);
+                    var visibleAliases = new HashSet<string>(
+                        _aliasScopes.SelectMany(scope => scope),
+                        StringComparer.OrdinalIgnoreCase);
 
-                    // HAVING
-                    ownJoinUsage.CurrentClause = JoinUsageClause.Having;
-                    AnalyzeFragment(query.HavingClause, ownJoinUsage);
+                    visibleAliases.UnionWith(localAliases);
 
-                    // ORDER BY
-                    ownJoinUsage.CurrentClause = JoinUsageClause.OrderBy;
-                    AnalyzeFragment(query.OrderByClause, ownJoinUsage);
+                    _aliasScopes.Push(localAliases);
 
-                    // Other JOIN conditions
-                    foreach (var otherJoin in joins)
+                    try
                     {
-                        if (ReferenceEquals(join, otherJoin))
-                            continue;
+                        AnalyzeQuery(node, visibleAliases, localAliases);
 
-                        if (otherJoin is not QualifiedJoin qualifiedOtherJoin)
-                            continue;
-
-                        ownJoinUsage.CurrentClause = JoinUsageClause.OtherJoin;
-
-                        AnalyzeFragment(
-                            qualifiedOtherJoin.SearchCondition,
-                            ownJoinUsage);
+                        base.ExplicitVisit(node);
                     }
-
-                    var qualifiedJoin = join as QualifiedJoin;
-
-                    _joins.Add(new SqlJoinInfo
+                    finally
                     {
-                        TableName = tableName,
-                        Alias = alias,
-                        JoinType = joinType,
+                        _aliasScopes.Pop();
+                    }
+                }
 
-                        IsUsedInSelect = ownJoinUsage.IsUsedInSelect,
-                        IsUsedInWhere = ownJoinUsage.IsUsedInWhere,
-                        IsUsedInOtherJoin = ownJoinUsage.IsUsedInOtherJoin,
-                        IsUsedInGroupBy = ownJoinUsage.IsUsedInGroupBy,
-                        IsUsedInHaving = ownJoinUsage.IsUsedInHaving,
-                        IsUsedInOrderBy = ownJoinUsage.IsUsedInOrderBy,
-                        IsDerivedTable = isDerivedTable, 
+                private void AnalyzeQuery(
+                    QuerySpecification query,
+                    IReadOnlyCollection<string> outerAliases,
+                    IReadOnlyCollection<string> rootAliases)
+                {
+                    if (query.FromClause == null)
+                        return;
 
-                        IsCorrelatedDerivedTable = isCorrelatedDerivedTable,
+                    var joinVisitor = new JoinCollectorVisitor();
+                    query.FromClause.Accept(joinVisitor);
 
-                        ReferencedOuterAliases = referencedOuterAliases,
+                    var joins = joinVisitor.Joins;
 
-                        CorrelationAnalysisPerformed = correlationAnalysisPerformed,
-                        HasJoinCondition =
-                            qualifiedJoin?.SearchCondition != null,
+                    var queryUsesDistinct =
+                        query.UniqueRowFilter == UniqueRowFilter.Distinct;
+                    var queryUsesAggregates = QueryUsesAggregateFunctions(query);
+                    var queryUsesTop = query.TopRowFilter != null;
 
-                        CanMultiplyRows = joinType is
-                            SqlJoinType.Inner or
-                            SqlJoinType.Left or
-                            SqlJoinType.Right or
-                            SqlJoinType.Full or
-                            SqlJoinType.Cross or
-                            SqlJoinType.CrossApply or
-                            SqlJoinType.OuterApply,
+                    foreach (var join in joins)
+                    {
+                        string? alias;
+                        bool isDerivedTable;
+                        var isCorrelatedDerivedTable = false;
 
-                        CanFilterLeftRows = joinType is
-    SqlJoinType.Inner or
-    SqlJoinType.Right or
-    SqlJoinType.Cross or
-    SqlJoinType.CrossApply,
+                        IReadOnlyList<string> referencedOuterAliases =
+                            Array.Empty<string>();
+                        IReadOnlyList<string> tableIdentifiers =
+                            Array.Empty<string>();
 
-                        QueryUsesDistinct =
-                            query.UniqueRowFilter == UniqueRowFilter.Distinct,
+                        string? tableName;
+                        var correlationAnalysisPerformed = false;
 
-                        QueryUsesAggregates = query.SelectElements
-                            .OfType<SelectScalarExpression>()
-                            .Any(x => x.Expression is FunctionCall function &&
-                                      function.FunctionName is not null &&
-                                      new[]
-                                      {
-                          "COUNT", "SUM", "AVG", "MIN", "MAX"
-                                      }.Contains(
-                                          function.FunctionName.Value,
-                                          StringComparer.OrdinalIgnoreCase)),
+                        switch (join.SecondTableReference)
+                        {
+                            case NamedTableReference table:
+                                tableName = table.SchemaObject?.BaseIdentifier?.Value;
+                                alias = table.Alias?.Value;
+                                isDerivedTable = false;
 
-                        QueryUsesTop = query.TopRowFilter != null
-                    });
+                                tableIdentifiers = table.SchemaObject?.Identifiers
+                                    ?.Select(x => x.Value)
+                                    .ToArray()
+                                    ?? Array.Empty<string>();
+
+                                break;
+
+                            case QueryDerivedTable derivedTable:
+                                alias = derivedTable.Alias?.Value;
+                                tableName = alias;
+                                isDerivedTable = true;
+
+                                tableIdentifiers = !string.IsNullOrWhiteSpace(alias)
+                                    ? new[] { alias }
+                                    : Array.Empty<string>();
+
+                                if (!string.IsNullOrWhiteSpace(alias))
+                                {
+                                    var dependencyResult =
+                                        _derivedTableDependencyAnalyzer.Analyze(
+                                            derivedTable,
+                                            outerAliases);
+
+                                    isCorrelatedDerivedTable =
+                                        dependencyResult.IsCorrelated;
+
+                                    referencedOuterAliases =
+                                        dependencyResult.ReferencedOuterAliases;
+
+                                    correlationAnalysisPerformed = true;
+                                }
+
+                                break;
+
+                            default:
+                                continue;
+                        }
+
+                        if (string.IsNullOrWhiteSpace(tableName))
+                            continue;
+
+                        var joinType = GetJoinType(join);
+
+                        var ownJoinUsage = new ColumnUsageVisitor(
+                            alias,
+                            tableName,
+                            rootAliases,
+                            tableIdentifiers);
+                        // SELECT
+                        ownJoinUsage.CurrentClause = JoinUsageClause.Select;
+                        AnalyzeSelect(query, ownJoinUsage);
+
+                        // WHERE
+                        ownJoinUsage.CurrentClause = JoinUsageClause.Where;
+                        AnalyzeFragment(query.WhereClause, ownJoinUsage);
+
+                        // GROUP BY
+                        ownJoinUsage.CurrentClause = JoinUsageClause.GroupBy;
+                        AnalyzeFragment(query.GroupByClause, ownJoinUsage);
+
+                        // HAVING
+                        ownJoinUsage.CurrentClause = JoinUsageClause.Having;
+                        AnalyzeFragment(query.HavingClause, ownJoinUsage);
+
+                        // ORDER BY
+                        ownJoinUsage.CurrentClause = JoinUsageClause.OrderBy;
+                        AnalyzeFragment(query.OrderByClause, ownJoinUsage);
+
+                        // Other JOIN conditions
+                        foreach (var otherJoin in joins)
+                        {
+                            if (ReferenceEquals(join, otherJoin))
+                                continue;
+
+                            if (otherJoin is not QualifiedJoin qualifiedOtherJoin)
+                                continue;
+
+                            ownJoinUsage.CurrentClause = JoinUsageClause.OtherJoin;
+
+                            AnalyzeFragment(
+                                qualifiedOtherJoin.SearchCondition,
+                                ownJoinUsage);
+                        }
+
+                        var qualifiedJoin = join as QualifiedJoin;
+
+                        _joins.Add(new SqlJoinInfo
+                        {
+                            TableName = tableName,
+                            Alias = alias,
+                            JoinType = joinType,
+
+                            IsUsedInSelect = ownJoinUsage.IsUsedInSelect,
+                            IsUsedInWhere = ownJoinUsage.IsUsedInWhere,
+                            IsUsedInOtherJoin = ownJoinUsage.IsUsedInOtherJoin,
+                            IsUsedInGroupBy = ownJoinUsage.IsUsedInGroupBy,
+                            IsUsedInHaving = ownJoinUsage.IsUsedInHaving,
+                            IsUsedInOrderBy = ownJoinUsage.IsUsedInOrderBy,
+                            IsDerivedTable = isDerivedTable, 
+
+                            IsCorrelatedDerivedTable = isCorrelatedDerivedTable,
+
+                            ReferencedOuterAliases = referencedOuterAliases,
+
+                            CorrelationAnalysisPerformed = correlationAnalysisPerformed,
+                            HasJoinCondition =
+                                qualifiedJoin?.SearchCondition != null,
+
+                            CanMultiplyRows = joinType is
+                                SqlJoinType.Inner or
+                                SqlJoinType.Left or
+                                SqlJoinType.Right or
+                                SqlJoinType.Full or
+                                SqlJoinType.Cross or
+                                SqlJoinType.CrossApply or
+                                SqlJoinType.OuterApply,
+
+                            CanFilterLeftRows = joinType is
+        SqlJoinType.Inner or
+        SqlJoinType.Right or
+        SqlJoinType.Cross or
+        SqlJoinType.CrossApply,
+
+                            QueryUsesDistinct = queryUsesDistinct,
+
+                            QueryUsesAggregates = queryUsesAggregates,
+
+                            QueryUsesTop = queryUsesTop
+                        });
+                    }
+                }
+
+                private static bool QueryUsesAggregateFunctions(
+                    QuerySpecification query)
+                {
+                    return query.SelectElements
+                        .OfType<SelectScalarExpression>()
+                        .Any(x =>
+                            x.Expression is FunctionCall function &&
+                            function.FunctionName is not null &&
+                            AggregateFunctionNames.Contains(
+                                function.FunctionName.Value));
+                }
+
+                private static void AnalyzeSelect(
+                    QuerySpecification query,
+                    ColumnUsageVisitor visitor)
+                {
+                    foreach (var selectElement in query.SelectElements)
+                        AnalyzeFragment(selectElement, visitor); 
+                }
+
+                private static void AnalyzeFragment(
+                    TSqlFragment? fragment,
+                    ColumnUsageVisitor visitor)
+                {
+                    if (fragment == null)
+                        return;
+
+                    fragment.Accept(visitor);
+                }
+
+
+                /// <summary>
+                /// Gets the normalized JOIN type.
+                /// </summary>
+                /// <param name="join">The JOIN table reference.</param>
+                /// <returns>The normalized JOIN type.</returns>
+                private static SqlJoinType GetJoinType(JoinTableReference join)
+                {
+                    return join switch
+                    {
+                        QualifiedJoin qualifiedJoin => qualifiedJoin.QualifiedJoinType switch
+                        {
+                            QualifiedJoinType.Inner => SqlJoinType.Inner,
+                            QualifiedJoinType.LeftOuter => SqlJoinType.Left,
+                            QualifiedJoinType.RightOuter => SqlJoinType.Right,
+                            QualifiedJoinType.FullOuter => SqlJoinType.Full,
+                            _ => SqlJoinType.Unknown
+                        },
+
+                        UnqualifiedJoin unqualifiedJoin => unqualifiedJoin.UnqualifiedJoinType switch
+                        {
+                            UnqualifiedJoinType.CrossJoin => SqlJoinType.Cross,
+                            UnqualifiedJoinType.CrossApply => SqlJoinType.CrossApply,
+                            UnqualifiedJoinType.OuterApply => SqlJoinType.OuterApply,
+                            _ => SqlJoinType.Unknown
+                        },
+
+                        _ => SqlJoinType.Unknown
+                    };
                 }
 
             }
-
-            private static void AnalyzeSelect(
-                QuerySpecification query,
-                ColumnUsageVisitor visitor)
-            {
-                foreach (var selectElement in query.SelectElements)
-                    AnalyzeFragment(selectElement, visitor); 
-            }
-
-            private static void AnalyzeFragment(
-                TSqlFragment? fragment,
-                ColumnUsageVisitor visitor)
-            {
-                if (fragment == null)
-                    return;
-
-                fragment.Accept(visitor);
-            }
-
-
-            /// <summary>
-            /// Gets the normalized JOIN type.
-            /// </summary>
-            /// <param name="join">The JOIN table reference.</param>
-            /// <returns>The normalized JOIN type.</returns>
-            private static SqlJoinType GetJoinType(JoinTableReference join)
-            {
-                return join switch
-                {
-                    QualifiedJoin qualifiedJoin => qualifiedJoin.QualifiedJoinType switch
-                    {
-                        QualifiedJoinType.Inner => SqlJoinType.Inner,
-                        QualifiedJoinType.LeftOuter => SqlJoinType.Left,
-                        QualifiedJoinType.RightOuter => SqlJoinType.Right,
-                        QualifiedJoinType.FullOuter => SqlJoinType.Full,
-                        _ => SqlJoinType.Unknown
-                    },
-
-                    UnqualifiedJoin unqualifiedJoin => unqualifiedJoin.UnqualifiedJoinType switch
-                    {
-                        UnqualifiedJoinType.CrossJoin => SqlJoinType.Cross,
-                        UnqualifiedJoinType.CrossApply => SqlJoinType.CrossApply,
-                        UnqualifiedJoinType.OuterApply => SqlJoinType.OuterApply,
-                        _ => SqlJoinType.Unknown
-                    },
-
-                    _ => SqlJoinType.Unknown
-                };
-            }
-
-        }
 
 
         /// <summary>
@@ -400,14 +422,6 @@ namespace GenerateDynamicSql.Analysis.Join
             {
                 var identifiers = node.MultiPartIdentifier?.Identifiers;
 
-                if (identifiers != null)
-                {
-                    Console.WriteLine(
-                        $"[COLUMN VISIT] " +
-                        $"Table={string.Join(".", _tableIdentifiers)} | " +
-                        $"Column={string.Join(".", identifiers.Select(x => x.Value))} | " +
-                        $"Clause={CurrentClause}");
-                } 
                 if (identifiers == null || identifiers.Count < 2)
                     return;
 
@@ -420,36 +434,6 @@ namespace GenerateDynamicSql.Analysis.Join
 
                 var qualifier = string.Join(".", qualifierParts);
 
-                //-------------------------
-                if (identifiers != null &&
-    identifiers.Count == 2 &&
-    string.Equals(
-        identifiers[0].Value,
-        "Categories",
-        StringComparison.OrdinalIgnoreCase))
-                {
-                    var qualifierPartstest = identifiers
-                        .Take(identifiers.Count - 1)
-                        .Select(x => x.Value)
-                        .ToArray();
-
-                    var qualifiertest = string.Join(".", qualifierPartstest);
-
-                    var isMatching = IsMatchingTable(qualifierPartstest);
-                    var isVisible = IsVisibleAsTarget(qualifiertest);
-
-                    Console.WriteLine("========== AMBIGUOUS REFERENCE DEBUG ==========");
-                    Console.WriteLine($"Column: {string.Join(".", identifiers.Select(x => x.Value))}");
-                    Console.WriteLine($"Alias: {_alias ?? "NULL"}");
-                    Console.WriteLine($"TableName: {_tableName}");
-                    Console.WriteLine($"TableIdentifiers: {string.Join(".", _tableIdentifiers)}");
-                    Console.WriteLine($"RootAliases: {string.Join(", ", _rootAliases)}");
-                    Console.WriteLine($"Qualifier: {qualifiertest}");
-                    Console.WriteLine($"IsMatchingTable: {isMatching}");
-                    Console.WriteLine($"IsVisibleAsTarget: {isVisible}");
-                    Console.WriteLine("================================================");
-                }
-                //-------------------------
                 if (!IsMatchingTable(qualifierParts))
                     return;
 
@@ -518,32 +502,36 @@ namespace GenerateDynamicSql.Analysis.Join
             }
 
             private bool IsMatchingTable(
-    IReadOnlyList<string> qualifierParts)
+                IReadOnlyList<string> qualifierParts)
             {
                 if (qualifierParts.Count == 0)
                     return false;
 
-                // Single-part references can refer to an alias
-                // or an unqualified table name.
-                if (qualifierParts.Count == 1)
+                // When an explicit alias is present, T-SQL requires
+                // references to use that alias. Matching the base table name
+                // as well could attribute a reference to another table that
+                // shares the same base name to this JOIN.
+                if (!string.IsNullOrWhiteSpace(_alias))
                 {
-                    var qualifier = qualifierParts[0];
-
-                    return
-                        (!string.IsNullOrWhiteSpace(_alias) &&
-                         string.Equals(
-                             qualifier,
-                             _alias,
-                             StringComparison.OrdinalIgnoreCase))
-                        ||
-                        string.Equals(
-                            qualifier,
-                            _tableName,
-                            StringComparison.OrdinalIgnoreCase);
+                    return qualifierParts.Count == 1 &&
+                           string.Equals(
+                               qualifierParts[0],
+                               _alias,
+                               StringComparison.OrdinalIgnoreCase);
                 }
 
-                // Schema-qualified references must match
-                // the corresponding table identifiers.
+                // Single-part references can refer to an unaliased table
+                // by its base name.
+                if (qualifierParts.Count == 1)
+                {
+                    return string.Equals(
+                        qualifierParts[0],
+                        _tableName,
+                        StringComparison.OrdinalIgnoreCase);
+                }
+
+                // Schema-qualified references must match the corresponding
+                // suffix of the declared table identifiers.
                 if (_tableIdentifiers.Count < qualifierParts.Count)
                     return false;
 

@@ -104,19 +104,37 @@ namespace GenerateDynamicSql.Models.Join
         public bool QueryUsesTop { get; init; }
 
         /// <summary>
-        /// Gets whether the JOIN is a potential removal candidate.
+        /// Gets whether the JOIN is a potential removal candidate based on usage analysis.
+        /// This does not guarantee that removing the JOIN is safe.
         /// </summary>
         public bool IsPotentialRemovalCandidate => !IsUsed;
+
+        /// <summary>
+        /// Gets whether the joined source is a derived table.
+        /// </summary>
         public bool IsDerivedTable { get; init; }
 
+        /// <summary>
+        /// Gets whether the joined source is a correlated derived table.
+        /// </summary>
         public bool IsCorrelatedDerivedTable { get; init; }
 
+        /// <summary>
+        /// Gets the aliases from the outer query referenced by the derived table.
+        /// </summary>
         public IReadOnlyList<string> ReferencedOuterAliases { get; init; }
             = Array.Empty<string>();
 
+        /// <summary>
+        /// Gets whether correlation analysis was performed for the derived table.
+        /// </summary>
         public bool CorrelationAnalysisPerformed { get; init; }
+
         /// <summary>
         /// Gets whether the JOIN requires manual review before removal.
+        /// This is true for unused JOINs when the JOIN lacks an ON condition,
+        /// can multiply rows, can filter left rows, involves derived tables,
+        /// or when the query uses DISTINCT, aggregates, or TOP.
         /// </summary>
         public bool RequiresManualReview =>
             !IsUsed &&
@@ -124,6 +142,8 @@ namespace GenerateDynamicSql.Models.Join
                 !HasJoinCondition ||
                 CanMultiplyRows ||
                 CanFilterLeftRows ||
+                IsDerivedTable ||
+                IsCorrelatedDerivedTable ||
                 QueryUsesDistinct ||
                 QueryUsesAggregates ||
                 QueryUsesTop

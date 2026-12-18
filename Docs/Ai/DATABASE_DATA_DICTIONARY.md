@@ -1,0 +1,20 @@
+# Cumulative Data Dictionary
+
+Last updated: 2026-12-16
+
+## JOIN Usage Analysis Database Impact
+
+JOIN Usage Analysis is a pure in-memory ScriptDom AST analysis feature. It does
+not create, read, write, or migrate any database objects. It does not execute
+SQL and does not use database migrations.
+
+**No database changes are required for this feature.**
+
+Affected database objects: none.
+
+| Object type | Object name | Columns / changes |
+| --- | --- | --- |
+| None | None | None |
+
+No tables, views, stored procedures, functions, indexes, constraints, or other
+database objects were added, modified, or removed by this task.
