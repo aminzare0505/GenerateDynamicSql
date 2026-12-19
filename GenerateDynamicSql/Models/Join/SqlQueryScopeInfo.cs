@@ -24,6 +24,18 @@ namespace GenerateDynamicSql.Models.Join
             = SqlQueryScopeKind.Unknown;
 
         /// <summary>
+        /// Gets the start offset of the scope's root specification in the
+        /// analyzed script.
+        /// </summary>
+        public int StartOffset { get; init; }
+
+        /// <summary>
+        /// Gets the length of the scope's root specification in the analyzed
+        /// script.
+        /// </summary>
+        public int FragmentLength { get; init; }
+
+        /// <summary>
         /// Gets the containing statement kind.
         /// </summary>
         public SqlStatementKind StatementKind { get; init; }
@@ -44,8 +56,10 @@ namespace GenerateDynamicSql.Models.Join
             = Array.Empty<string>();
 
         /// <summary>
-        /// Gets the outer exposed names referenced from this scope when they
-        /// are not defined by this scope.
+        /// Gets the enclosing-scope exposed names directly referenced by
+        /// column references in this scope when they are not defined by this
+        /// scope. References inside nested scopes are attributed to those
+        /// nested scopes and are not propagated transitively.
         /// </summary>
         public IReadOnlyList<string> OuterReferencedAliases { get; init; }
             = Array.Empty<string>();

@@ -1,6 +1,6 @@
 # JOIN Usage Analysis — Technical Documentation
 
-Last updated: 2026-12-18
+Last updated: 2026-12-19
 
 ## Purpose and Scope
 
@@ -8,12 +8,14 @@ JOIN Usage Analysis inspects a ScriptDom `TSqlFragment` and produces a reusable
 in-memory analysis model plus a JOIN-centric report. It records:
 
 - JOIN usage per clause for SELECT, INSERT ... SELECT, UPDATE, DELETE, and
-  nested query specifications;
-- UPDATE/DELETE target metadata and SET right-hand-side dependencies;
-- query and data-modification scopes, nested scope relationships, tables,
-  aliases, and outer-scope references;
-- predicate trees, reusable predicate/fragment metadata, and conservative
-  optional-predicate candidates;
+  nested query specifications, including written table identifiers;
+- UPDATE/DELETE target metadata (named tables and table variables) and SET
+  right-hand-side dependencies, including function-call SET clauses such as
+  XML `.modify()`;
+- query and data-modification scopes, nested scope relationships, root
+  offsets, tables, aliases, and direct outer-scope references;
+- predicate trees, reusable predicate/fragment metadata, conservative
+  optional-predicate candidates, and conservative `Other` leaf status;
 - parameters and variables, their declaration metadata, usages, and predicate
   dependencies;
 - analysis status and confidence for scopes, JOINs, and predicate fragments.
@@ -21,7 +23,8 @@ in-memory analysis model plus a JOIN-centric report. It records:
 The analyzer is **analysis-only**: it never removes or rewrites JOINs,
 predicates, or SQL fragments, never executes SQL, and never accesses a
 database. The analysis model does not depend on `SqlJoinReportEntry`; reports
-are built from the analysis result.
+are built from the analysis result. The generator-facing readiness contract is
+in `Docs/Ai/ANALYSIS_MODEL_CODE_GENERATION_CONTRACT.md`.
 
 Related source files:
 
@@ -71,8 +74,11 @@ Related source files:
 4. Each visited `QuerySpecification`, `UpdateSpecification`, or
    `DeleteSpecification` is registered as a query/DML scope. Its `FROM` tables
    and aliases are collected with scope-local visitors that stop at nested
-   query scopes. The scope is registered with its parent scope, tables,
-   aliases, query-shape flags, and status seed information.
+   query scopes. The scope is registered with its parent scope, tables (with
+   written identifiers), aliases, query-shape flags, root specification
+   `StartOffset`/`FragmentLength`, and status seed information. For DML, a
+   named or table-variable target not present in `FROM` is added to scope
+   tables, and table-variable targets mark the scope partial.
 5. For each analyzed `FROM` clause, `JoinCollectorVisitor` collects
    `QualifiedJoin` and `UnqualifiedJoin` nodes once for the scope and reuses
    the list for JOIN analysis and predicate analysis. It does not descend into
@@ -81,20 +87,22 @@ Related source files:
 6. For each collected JOIN, the analyzer resolves the joined source
    (`NamedTableReference`, `QueryDerivedTable`, table variables, table-valued
    functions, `OPENJSON`, `PIVOT`/`UNPIVOT`, and other recognized table-source
-   kinds), records `TableSourceKind`, checks DML target matching, runs derived
-   table correlation analysis, and computes clause usage with
-   `ColumnUsageVisitor`.
+   kinds), records `TableSourceKind` and written `TableIdentifiers`, checks DML
+   target matching, runs derived table correlation analysis, and computes
+   clause usage with `ColumnUsageVisitor`.
 7. `ColumnUsageVisitor` traverses `SELECT` (SELECT only), `WHERE`,
    `GROUP BY` (SELECT only), `HAVING` (SELECT only), `ORDER BY` (SELECT only),
-   UPDATE `SET` right-hand sides, and the `ON` conditions of *other* JOINs,
-   recording clause-specific usage flags on `SqlJoinInfo`.
+   UPDATE `SET` assignment right-hand sides and function-call mutator
+   arguments, and the `ON` conditions of *other* JOINs, recording
+   clause-specific usage flags on `SqlJoinInfo`.
 8. `SqlPredicateAnalyzer` converts WHERE, HAVING, and JOIN ON conditions into
    predicate trees and reusable fragments, recording referenced columns,
    parameters, unqualified-column ambiguity, subquery indicators, status, and
    optional-predicate candidates. `ParameterUsageCollectorVisitor` records
-   parameter/variable usages in non-predicate clauses (SELECT, SET, GROUP BY,
-   ORDER BY, TOP, window, FROM source expressions, etc.) without descending
-   into nested query scopes.
+   parameter/variable usages in non-predicate clauses (SELECT, SET including
+   function-call SET arguments, GROUP BY, ORDER BY, TOP, window, FROM source
+   expressions, and table-variable DML targets) without descending into nested
+   query scopes.
 9. `SqlAnalysisModelCollector` resolves final scope status/confidence, builds
    parameter entries (declarations merged with usages and predicate/fragment
    dependencies), and holds predicates and fragments.
@@ -110,23 +118,31 @@ The analysis model is designed so future Dynamic SQL and C# code generators
 can consume it without reparsing the AST or depending on report models:
 
 - **Scopes** (`SqlQueryScopeInfo`) describe query/DML boundaries, parent/child
-  relationships, tables, exposed aliases, outer references, query shape, and
-  status/confidence.
+  relationships, root specification offsets (`StartOffset`/`FragmentLength`),
+  tables (with written `TableIdentifiers`), exposed aliases, direct outer
+  references, query shape, and status/confidence.
 - **Predicates** (`SqlPredicateInfo`) describe a tree of logical groups
   (AND/OR/NOT) and leaf predicates, each linked to a **fragment**
-  (`SqlQueryFragmentInfo`) containing SQL text, offsets, referenced columns,
-  referenced parameters, optionality signal, and status/confidence.
+  (`SqlQueryFragmentInfo`) containing SQL text, offsets, directly referenced
+  columns/parameters, optionality signal, and status/confidence.
 - **Parameters** (`SqlParameterAnalysisInfo`) merge procedure parameter and
-  local/table variable declarations with usage locations and dependent
+  local/table variable declarations with usage locations (including
+  function-call SET arguments and table-variable DML targets) and dependent
   predicate/fragment identifiers, plus the optional-predicate signal.
-- **JOINs** (`SqlJoinInfo`) carry usage flags, scope association, source kind,
-  DML target context, derived-table correlation, and status/confidence.
+- **JOINs** (`SqlJoinInfo`) carry written `TableIdentifiers`, usage flags,
+  scope association, source kind, DML target context, derived-table
+  correlation, and status/confidence.
 - **Data modifications** (`SqlDataModificationInfo`) carry UPDATE/DELETE
-  target and SET metadata, including the `ScopeId`.
+  target metadata (`TargetSourceKind`, written `TargetIdentifiers`, resolved
+  table/alias), SET column metadata including function-call SET clauses, and
+  the `ScopeId`.
 
 `SqlAnalysisStatus` values are `Unknown`, `FullyAnalyzed`,
 `PartiallyAnalyzed`, `Ambiguous`, `RequiresManualReview`, and `Unsupported`.
 `SqlAnalysisConfidence` values are `High`, `Medium`, and `Low`.
+
+See `Docs/Ai/ANALYSIS_MODEL_CODE_GENERATION_CONTRACT.md` for the ten-section
+consumer contract and generation safety obligations.
 
 ## Query Scope Management
 
@@ -137,18 +153,32 @@ can consume it without reparsing the AST or depending on report models:
   `QueryScopes` currently registers `Select`, `Update`, and `Delete` scopes
   (nested query specifications inside INSERT/MERGE still register as `Select`
   with the inherited `StatementKind`).
+- Each registered scope records `StartOffset` and `FragmentLength` from its
+  root specification node (`QuerySpecification`, `UpdateSpecification`, or
+  `DeleteSpecification`) in the analyzed script. This span covers the
+  specification only, not enclosing statement/CTE/UNION wrappers.
 - When a nested query scope is registered while another scope is active, its
   `ParentScopeId` points to the enclosing scope and the parent's
   `ChildScopeIds` includes the child. CTE bodies and UNION branches are
   analyzed as separate root scopes with no synthetic parent.
 - Scope-local tables are collected by `ScopeTableCollectorVisitor` without
   descending into nested query scopes. Each `SqlScopeTableInfo` records
-  `TableName`, optional `Alias`, `IsDerivedTable`, and `SourceKind`.
+  `TableName`, `TableIdentifiers` as written when available (schema-qualified
+  for named/table-valued-function sources, variable name for table variables,
+  alias for derived tables; possibly empty for some `Other` sources), optional
+  `Alias`, `IsDerivedTable`, and `SourceKind`. For DML, the target is added to
+  scope tables if not already represented by the `FROM` clause.
 - `Aliases` contains the exposed names collected for that scope (explicit
-  aliases, and base and schema-qualified names for unaliased named tables).
-- `OuterReferencedAliases` contains qualifiers referenced by column references
-  in the scope that are not local aliases but match enclosing scope aliases.
-  `ScopeOuterReferenceVisitor` stops at nested query scopes.
+  aliases, base and schema-qualified names for unaliased named tables, and for
+  DML target exposed names including table-variable targets).
+- `OuterReferencedAliases` contains qualifiers **directly referenced by column
+  references in that scope** that are not local aliases but match any
+  enclosing scope's exposed aliases, sorted case-insensitively and
+  case-insensitively de-duplicated. `ScopeOuterReferenceVisitor` stops at
+  nested query scopes: child-scope references belong to the child, not the
+  parent, and are not propagated transitively to ancestors. A scope may
+  directly reference aliases from any enclosing ancestor (parent or
+  grandparent); local aliases shadow enclosing aliases.
 - `QueryUsesDistinct`, `QueryUsesAggregates`, and `QueryUsesTop` describe the
   scope's query shape. DML scopes populate `QueryUsesTop` from `TopRowFilter`;
   distinct/aggregates are false for DML scopes.
@@ -160,9 +190,11 @@ can consume it without reparsing the AST or depending on report models:
      `RequiresManualReview`/`Low`;
   4. nested/partial constructs: `PartiallyAnalyzed`/`Medium`;
   5. otherwise `FullyAnalyzed`/`High`.
-- Scope status receives signals from predicate fragments, JOIN analysis status,
-  comma/multiple direct FROM items, unsupported table references, non-named/
-  non-derived table sources, and unqualified references detected for JOINs.
+- Scope status receives signals from predicate fragments (including
+  conservative `Other` leaf status), JOIN analysis status, comma/multiple
+  direct FROM items, unsupported or non-named/non-derived table sources,
+  function-call SET clauses, table-variable DML targets, and unqualified
+  references detected for JOINs.
 
 ## Alias Resolution and Table Source Kinds
 
@@ -170,20 +202,34 @@ can consume it without reparsing the AST or depending on report models:
   or data-modification scope. The aliases visible to a query are the union of
   the current scope's local aliases and all enclosing scopes.
 - For UPDATE/DELETE scopes, local aliases include the `FROM` aliases and the
-  target table's exposed names (its alias, or its base name and fully qualified
-  name when unaliased). This allows correlated subqueries in `WHERE` and `SET`
+  target's exposed names (its alias, or for named targets the base name and
+  fully qualified name when unaliased; for table-variable targets the variable
+  name `@t`). This allows correlated subqueries in `WHERE` and `SET`
   right-hand sides to resolve references to the target and joined tables.
 - `ColumnUsageVisitor` maintains its own stack of nested query alias sets.
   A reference is rejected as a target for the root JOIN if any active nested
   scope defines the same qualifier (shadowing). This preserves multi-level
   shadowing: an inner alias with the same name as an outer JOIN alias does not
   attribute columns to the outer JOIN.
-- For UPDATE/DELETE targets, a single-part target written as an alias is
-  resolved to the matching named table alias in the `FROM` clause when one
-  exists. The resolved base table name and alias are stored in
-  `SqlDataModificationInfo` and on each JOIN's DML target fields. DML target
-  matching uses the alias when an alias is present; otherwise it compares
-  target table identifiers/exposed names.
+- For UPDATE/DELETE targets:
+  - a single-part named target written as an alias is resolved to the matching
+    named table alias in the `FROM` clause when one exists. The resolved base
+    table name and alias are stored in `SqlDataModificationInfo` and on each
+    JOIN's DML target fields;
+  - a `VariableTableReference` target produces `TargetTableName`/written
+    `TargetIdentifiers` containing the variable name (for example `@t`),
+    `TargetSourceKind = TableVariable`, `IsTargetAliasResolved = false`, and
+    the target is added to the scope's `Tables` (if not already present from
+    `FROM`) and exposed names. Table-variable targets mark the scope
+    `PartiallyAnalyzed`;
+  - DML target matching uses the alias when an alias is present; otherwise it
+    compares target identifiers/resolved identifiers against the JOIN's
+    identifiers/exposed names.
+- Scope table entries and JOIN entries record written `TableIdentifiers`:
+  schema-qualified identifiers for named tables and schema-object table-valued
+  functions, the variable name for table variables, the alias for derived
+  tables, and function names for some table-valued function kinds. Other
+  recognized source kinds may expose an empty list.
 - `SqlTableAliasCollectorVisitor` and `ScopeTableCollectorVisitor` recognize:
   - `NamedTableReference` (`SqlTableSourceKind.NamedTable`);
   - `QueryDerivedTable` / `InlineDerivedTable` (`DerivedTable`);
@@ -240,7 +286,7 @@ nested shadowing scopes.
 | `IsUsedInGroupBy` | Qualifier referenced in GROUP BY. |
 | `IsUsedInHaving` | Qualifier referenced in HAVING. |
 | `IsUsedInOrderBy` | Qualifier referenced in ORDER BY. |
-| `IsUsedInSet` | Qualifier referenced in an UPDATE SET right-hand side expression. |
+| `IsUsedInSet` | Qualifier referenced in an UPDATE `SET` right-hand side expression or in the arguments of a function-call SET clause (for example `column.modify(...)`). |
 | `IsUsedElsewhere` | Reserved; currently never populated. |
 
 Additional JOIN metadata:
@@ -249,6 +295,10 @@ Additional JOIN metadata:
   `Update`, `Delete`, `Merge`).
 - `ScopeId` identifies the containing query scope.
 - `TableSourceKind` identifies the joined source kind.
+- `TableIdentifiers` records the joined source identifiers as written when
+  available (schema-qualified for named/table-valued-function sources, variable
+  name for table variables, alias for derived tables; may be empty for other
+  source kinds).
 - `IsDmlTarget` is true when the JOIN's table/alias matches the UPDATE or
   DELETE target.
 - `DmlTargetTableName` and `DmlTargetAlias` carry the containing DML target
@@ -303,9 +353,14 @@ as `COUNT(*)` are not treated as unqualified column references. Unqualified
   A fragment containing a nested subquery is marked `PartiallyAnalyzed`/`Medium`
   because nested dependency attribution lives in the child scope; its own
   `ReferencedColumns`/`ReferencedParameters` reflect direct references only.
-- Fragment status: unqualified column references → `Ambiguous`/`Low`; nested
-  subquery present → `PartiallyAnalyzed`/`Medium`; otherwise
-  `FullyAnalyzed`/`High`.
+- Fragment status: unqualified column references → `Ambiguous`/`Low`; an
+  `Other` leaf predicate (conservative fallback for predicate shapes such as
+  `IS DISTINCT FROM` that are not specifically modeled) →
+  `RequiresManualReview`/`Low`; nested subquery present →
+  `PartiallyAnalyzed`/`Medium`; otherwise `FullyAnalyzed`/`High`. Unqualified
+  columns take precedence over `Other` because ambiguity is checked first.
+  Logical-group and `NOT` fragments use the same reference-based resolution
+  without the `Other` leaf rule.
 - **Optional predicate signal**: a `LogicalGroup` OR fragment is
   `CanBecomeOptional` when one side is a direct non-negated parameter null
   check (`@p IS NULL`) and both sides directly reference the same `@p`
@@ -343,9 +398,11 @@ entries keyed case-insensitively by name:
   `StartOffset`/`FragmentLength`. Predicate usages are collected for WHERE,
   HAVING, and JOIN ON predicate leaves; predicate group fragments contribute
   distinct parameter names and predicate/fragment dependencies. Non-predicate
-  usages are collected from SELECT, SET, GROUP BY, ORDER BY, TOP, window
-  clauses, and FROM table source expressions (function/OPENJSON arguments),
-  stopping at nested query scopes.
+  usages are collected from SELECT, SET (assignment right-hand sides and
+  function-call SET mutator arguments), GROUP BY, ORDER BY, TOP, window
+  clauses, FROM table source expressions (function/OPENJSON arguments), and
+  table-variable DML targets (`Clause = Other` for targets, with no predicate
+  or fragment IDs), stopping at nested query scopes.
 - **Dependencies**: `DependentPredicateIds` and `DependentFragmentIds` list
   predicate nodes/fragments that reference the parameter, including logical
   groups. `CanMakePredicateOptional` is set only for the specific parameter
@@ -358,14 +415,25 @@ entries keyed case-insensitively by name:
 `UpdateDeleteSpecificationBase`) are analyzed as follows:
 
 - A scope kind of `Update` or `Delete` is registered with the statement's own
-  `FROM` tables/aliases and target exposed names.
+  `FROM` tables/aliases and target exposed names. A named target not present
+  in `FROM` is added to scope `Tables` with its written `TableIdentifiers`; a
+  table-variable target (for example `UPDATE @t ...` or `DELETE FROM @t`) is
+  added with `SourceKind = TableVariable`, `TableIdentifiers = ["@t"]`,
+  exposed as `@t` (or its alias when present), and marks the scope
+  `PartiallyAnalyzed`.
 - The statement's own `FROM` clause joins are collected and analyzed using the
   same JOIN and column usage visitor as SELECT.
 - The `WHERE` clause is analyzed for all JOINs and contributes predicates.
-- For UPDATE, each `AssignmentSetClause.NewValue` (SET right-hand side) is
-  analyzed and sets `IsUsedInSet` when it references the JOIN. The assignment
-  target column on the left-hand side is not analyzed as JOIN usage; SET
-  columns are recorded separately in `SqlDataModificationInfo.SetClauseColumns`.
+- For UPDATE:
+  - each `AssignmentSetClause.NewValue` (SET right-hand side) is analyzed and
+    sets `IsUsedInSet` when it references the JOIN; its arguments are also
+    recorded as parameter usages with `Clause = Set`;
+  - each `FunctionCallSetClause.MutatorFunction.Parameters` expression (for
+    example the argument of `p.Notes.modify('...')`) is analyzed for JOIN
+    usage (`IsUsedInSet`) and parameter usage (`Clause = Set`);
+  - assignment target columns and function-call call-target identifiers are
+    not analyzed as JOIN usage; SET columns are recorded separately in
+    `SqlDataModificationInfo.SetClauseColumns`.
 - References in another JOIN's `ON` condition set `IsUsedInOtherJoin`.
 - The containing statement kind is set to `Update` or `Delete` on every JOIN in
   the statement, including joins in nested subqueries and derived tables.
@@ -375,12 +443,49 @@ entries keyed case-insensitively by name:
   statement (including direct `UpdateSpecification`/`DeleteSpecification`
   fragments analyzed standalone) with:
   - `ScopeId`, `StatementKind`
-  - `TargetTableName`, `TargetAlias`, `TargetIdentifiers`
+  - `TargetTableName`, `TargetAlias`, `TargetIdentifiers` (as written),
+    `TargetSourceKind` (`NamedTable`, `TableVariable`, or `Unknown`)
   - `IsTargetAliasResolved`
   - `HasFromClause`, `HasWhereClause`, `HasTopClause`, `HasSetClause`
-  - `SetClauseColumns`
+  - `SetClauseColumns` — dotted assignment columns and, for function-call SET
+    clauses, dotted call-target identifiers (for example `p.Notes` for
+    `SET p.Notes.modify(...)`, not the method name)
+  - `HasFunctionCallSetClauses`, `HasUnresolvedSetClauseColumns`
   - `FromJoinCount` (only JOINs in the statement's own `FROM` clause).
 - `QueryUsesTop` is populated for DML from `TopRowFilter`.
+
+### Function-call SET clauses
+
+- A `FunctionCallSetClause` (for example XML `column.modify(...)`) is
+  recognized conservatively:
+  - `HasFunctionCallSetClauses = true`;
+  - when `MutatorFunction.CallTarget` is a
+    `MultiPartIdentifierCallTarget` with identifiers, the dotted call-target
+    identifiers are appended to `SetClauseColumns` in source order;
+  - when the call target is missing, not a multi-part identifier target, or
+    has no identifiers, `HasUnresolvedSetClauseColumns = true` and nothing is
+    added for that clause;
+  - the containing scope is recorded `PartiallyAnalyzed` whenever any
+    function-call SET clause (resolved or not) is present.
+- The clause syntax is never rewritten or simplified into an assignment.
+  Mutator semantics (e.g., XML method behavior), return types, evaluation
+  order, and expression call targets are not modeled.
+
+### Table-variable targets
+
+- `ResolveDmlTarget` accepts `VariableTableReference`; a non-empty variable
+  name produces `TargetTableName = "@t"`, `TargetIdentifiers = ["@t"]`,
+  `TargetSourceKind = TableVariable`, `TargetAlias` only if present in the
+  AST, and `IsTargetAliasResolved = false`.
+- The target variable name is collected as a parameter usage with
+  `Clause = Other` (no predicate/fragment ID), and its declaration (when in
+  the analyzed script) appears as a `TableVariable` parameter entry.
+- The scope's `Tables` contains the table variable once, with
+  `SourceKind = TableVariable`; if the `FROM` clause already declares `@t`
+  (for example `UPDATE @t ... FROM @t AS tt`), the existing entry is retained
+  and no duplicate is added.
+- Table-variable targets mark the containing scope `PartiallyAnalyzed`
+  (conservative, since table-variable body columns are not modeled).
 
 For example:
 
@@ -393,9 +498,27 @@ WHERE p.IsActive = 1;
 ```
 
 produces one JOIN for `Categories`/`c` with `StatementKind = Update`,
-`ScopeId` pointing to the UPDATE scope, `IsUsedInSet = true`, `IsUsed = true`,
-and `DataModifications` containing target `Products` alias `p` with SET column
-`p.Price`.
+`ScopeId` pointing to the UPDATE scope, `TableIdentifiers = ["dbo","Categories"]`,
+`IsUsedInSet = true`, `IsUsed = true`, and `DataModifications` containing
+target `Products` alias `p` with `TargetIdentifiers = ["p"]`,
+`IsTargetAliasResolved = true`, `TargetSourceKind = NamedTable`, and SET
+column `p.Price`.
+
+For example, adding a function-call SET clause:
+
+```sql
+UPDATE p
+SET p.Price = c.PriceMultiplier * p.Price,
+    p.Notes.modify('replace value of (/x/text())[1] with "y"')
+FROM dbo.Products p
+INNER JOIN dbo.Categories c ON c.Id = p.CategoryId
+WHERE p.IsActive = 1;
+```
+
+produces `SetClauseColumns = ["p.Price", "p.Notes"]`,
+`HasFunctionCallSetClauses = true`,
+`HasUnresolvedSetClauseColumns = false`, and a `PartiallyAnalyzed` /
+`Medium` UPDATE scope.
 
 Additional unqualified columns such as `WHERE IsActive = 1` set
 `HasUnqualifiedColumnReferences = true` on the JOIN and mark the scope
@@ -450,13 +573,14 @@ ORDER BY expressions.
 ## Analysis and Report Consistency
 
 `SqlJoinReportBuilder` copies every field from `SqlJoinInfo` to
-`SqlJoinReportEntry` one-to-one, including table name, alias, JOIN type, all
-usage flags, statement/DML metadata, `ScopeId`, `TableSourceKind`,
-`AnalysisStatus`, `AnalysisConfidence`, ambiguity metadata, row/filter/
-query-shape flags, and derived-table/correlation data. Computed properties
-(`IsUsed`, `IsPotentialRemovalCandidate`, `RequiresManualReview`) use identical
-formulas on both models. Therefore `Analysis.Joins.Count == Report.JoinCount`,
-and per-JOIN data matches between the two outputs.
+`SqlJoinReportEntry` one-to-one, including table name, alias,
+`TableIdentifiers`, JOIN type, all usage flags, statement/DML metadata,
+`ScopeId`, `TableSourceKind`, `AnalysisStatus`, `AnalysisConfidence`,
+ambiguity metadata, row/filter/query-shape flags, and
+derived-table/correlation data. Computed properties (`IsUsed`,
+`IsPotentialRemovalCandidate`, `RequiresManualReview`) use identical formulas
+on both models. Therefore `Analysis.Joins.Count == Report.JoinCount`, and
+per-JOIN data matches between the two outputs.
 `SqlJoinReport.PotentialRemovalCandidates` and
 `SqlJoinUsageAnalysisResult.PotentiallyUnusedJoins` select the same `!IsUsed`
 set.
@@ -472,8 +596,9 @@ consume `Analysis` or the pipeline's `Analysis` property.
 | --- | --- | --- |
 | SELECT | Yes | Scope, aliases, table sources, JOINs, predicates, parameters, and clause usage analyzed. Qualified references are fully analyzed; unqualified references are flagged Ambiguous. |
 | INSERT ... SELECT | Yes | Insert statement sets `StatementKind = Insert`; nested SELECT registers a `Select` scope with `StatementKind = Insert`; JOINs/WHERE/predicates analyzed. INSERT target/columns are not recorded in `DataModifications`. |
-| UPDATE ... FROM | Yes | `Update` scope, target resolution, FROM JOINs, WHERE, SET RHS dependencies, predicates, parameters, and `SqlDataModificationInfo`. |
-| DELETE ... FROM | Yes | `Delete` scope, target resolution, FROM JOINs, WHERE, predicates, parameters, and `SqlDataModificationInfo`. |
+| UPDATE ... FROM | Yes | `Update` scope, named/alias-resolved or table-variable target metadata, FROM JOINs, WHERE, SET assignment RHS and function-call SET arguments, predicates, parameters, and `SqlDataModificationInfo`. |
+| DELETE ... FROM | Yes | `Delete` scope, named/alias-resolved or table-variable target metadata, FROM JOINs, WHERE, predicates, parameters, and `SqlDataModificationInfo`. |
+| UPDATE SET `column.method(...)` | Yes (conservative) | `FunctionCallSetClause` recognized: call-target identifiers recorded in `SetClauseColumns` when resolvable, `HasFunctionCallSetClauses` set, arguments analyzed for JOIN/parameter usage; scope marked `PartiallyAnalyzed`; unresolved call targets set `HasUnresolvedSetClauseColumns`. Mutator semantics not modeled. |
 | MERGE | Parse/AST only | Not fully implemented. Nested query specifications (for example in `USING`) are analyzed as `Select` scopes with `StatementKind = Merge`; scopes/JOINs are marked `RequiresManualReview`/`Low`. MERGE target, ON, WHEN actions, and DML info are not modeled. |
 | UNION / UNION ALL | Yes | Each branch `QuerySpecification` is analyzed as its own root scope; no synthetic set-operation scope or branch linkage is created. |
 | CTE | Yes | Each CTE query specification is analyzed as its own root scope; CTE references are treated as named tables. Column mappings/lineage are not resolved. |
@@ -485,7 +610,7 @@ consume `Analysis` or the pipeline's `Analysis` property.
 | Window Functions | Yes (usage) | SELECT/window column references count as SELECT usage. Windowed aggregate calls are excluded from `QueryUsesAggregates`. Window semantics/lineage are not modeled. |
 | GROUP BY / HAVING | Yes | Usage flags `IsUsedInGroupBy`/`IsUsedInHaving`; HAVING predicates analyzed; aggregates detected. |
 | DISTINCT / TOP | Yes | `QueryUsesDistinct`/`QueryUsesTop` on JOIN and scope; contributes to manual review. TOP parameter usages collected. |
-| Table Variables | Yes | Source kind `TableVariable`, aliases exposed, declarations recorded as `SqlParameterKind.TableVariable`; joins recognized and marked partial. Table-variable body columns are not modeled. |
+| Table Variables | Yes | Source kind `TableVariable`, aliases exposed, written identifier recorded, declarations recorded as `SqlParameterKind.TableVariable`; joins recognized and marked partial. UPDATE/DELETE table-variable targets recorded in `SqlDataModificationInfo` (`TargetSourceKind = TableVariable`) and scope tables; target usage recorded as a parameter usage. Table-variable body columns are not modeled. |
 | Table-Valued Functions | Yes | Source kind `TableValuedFunction` (schema/global/built-in/method), aliases exposed, joins recognized and marked partial; arguments participate in parameter usage collection. |
 | OPENJSON | Yes | Source kind `OpenJson`, alias exposed, joins recognized and marked partial; source expressions participate in parameter usage collection. |
 | PIVOT / UNPIVOT | Yes (source) | Source kinds `Pivot`/`Unpivot`, aliases exposed, underlying source recorded in scope; joins against pivot/unpivot aliases recognized and partial. Pivot output lineage is not modeled. |
@@ -501,6 +626,9 @@ consume `Analysis` or the pipeline's `Analysis` property.
   nested scopes do not leak aliases or tables into parents.
 - `SqlPredicateAnalyzer` and `FragmentReferenceCollector` stop at nested query
   scopes to avoid duplicate traversal/attribution.
+- Scope root offsets are copied directly from the registered AST node (O(1));
+  table identifiers are captured from identifiers already traversed by the
+  scope/JOIN collectors.
 - Script text generation (`Sql160ScriptGenerator`) is performed once per
   fragment and once per declaration field where needed.
 - Each JOIN still runs its own `ColumnUsageVisitor` over the scope's clause
@@ -514,8 +642,20 @@ consume `Analysis` or the pipeline's `Analysis` property.
   metadata.
 - MERGE support is AST review/partial only; no full MERGE analysis.
 - UPDATE/DELETE support covers `UpdateSpecification`/`DeleteSpecification` and
-  their `FROM`/`WHERE`/SET right-hand sides. `OUTPUT` clauses and SET assignment
-  left-hand sides as JOIN usage are not analyzed.
+  their `FROM`/`WHERE`/SET right-hand sides and function-call SET arguments.
+  `OUTPUT` clauses and SET assignment left-hand sides as JOIN usage are not
+  analyzed.
+- `FunctionCallSetClause` support records call-target identifiers, flags,
+  JOIN/parameter usage of arguments, and conservative partial status; it does
+  not model mutator semantics (including XML method behavior), evaluation
+  order, return types, or expression call targets. Unresolved call targets are
+  flagged and must be preserved.
+- Table-variable targets are modeled for metadata/usage, but table-variable
+  column schemas and body definitions are not modeled; table-variable scopes
+  are always `PartiallyAnalyzed`.
+- DML target resolution covers named table references (including single-part
+  alias resolution from `FROM`) and table-variable references. Other target
+  reference forms do not receive DML target metadata.
 - Comma joins are not modeled as JOIN entries; scopes with comma/multiple
   direct FROM items are marked partial.
 - Parenthesized join groups are only partially modeled; outer joins whose
@@ -529,9 +669,13 @@ consume `Analysis` or the pipeline's `Analysis` property.
   are never reported as fully analyzed.
 - `HasUnqualifiedColumnReferences` is coarse: it can be set by identifiers that
   may resolve to SELECT aliases (for example in ORDER BY).
-- DML target resolution only resolves a single-part target written as an alias
-  to a named table alias in the statement's `FROM` clause. Other target forms
-  retain their written identifiers.
+- Scope `StartOffset`/`FragmentLength` cover the root specification
+  (`QuerySpecification`, `UpdateSpecification`, or `DeleteSpecification`), not
+  an enclosing statement, CTE, or UNION wrapper.
+- `SqlJoinUsageAnalyzer` supports `NamedTableReference` targets (including
+  single-part alias resolution from `FROM`) and `VariableTableReference`
+  targets. DML targets of any other `TableReference` kind retain
+  empty/default target metadata and are not fully analyzed.
 - Aggregate detection uses a fixed function-name set and ignores windowed
   calls; non-standard/aggregate-like functions may leave
   `QueryUsesAggregates` false.

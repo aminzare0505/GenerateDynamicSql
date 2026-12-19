@@ -38,7 +38,9 @@ namespace GenerateDynamicSql.Analysis.Join
             IReadOnlyCollection<string> aliases,
             bool queryUsesDistinct,
             bool queryUsesAggregates,
-            bool queryUsesTop)
+            bool queryUsesTop,
+            int startOffset,
+            int fragmentLength)
         {
             var scope = new ScopeBuilder
             {
@@ -50,7 +52,9 @@ namespace GenerateDynamicSql.Analysis.Join
                 Aliases = aliases.ToList(),
                 QueryUsesDistinct = queryUsesDistinct,
                 QueryUsesAggregates = queryUsesAggregates,
-                QueryUsesTop = queryUsesTop
+                QueryUsesTop = queryUsesTop,
+                StartOffset = startOffset,
+                FragmentLength = fragmentLength
             };
 
             _scopes.Add(scope);
@@ -284,6 +288,8 @@ namespace GenerateDynamicSql.Analysis.Join
                         ParentScopeId = scope.ParentScopeId,
                         QueryKind = scope.QueryKind,
                         StatementKind = scope.StatementKind,
+                        StartOffset = scope.StartOffset,
+                        FragmentLength = scope.FragmentLength,
                         Tables = scope.Tables,
                         Aliases = scope.Aliases,
                         OuterReferencedAliases = scope.OuterReferencedAliases,
@@ -493,6 +499,10 @@ namespace GenerateDynamicSql.Analysis.Join
             public SqlQueryScopeKind QueryKind { get; init; }
 
             public SqlStatementKind StatementKind { get; init; }
+
+            public int StartOffset { get; init; }
+
+            public int FragmentLength { get; init; }
 
             public IReadOnlyList<SqlScopeTableInfo> Tables { get; init; }
                 = Array.Empty<SqlScopeTableInfo>();

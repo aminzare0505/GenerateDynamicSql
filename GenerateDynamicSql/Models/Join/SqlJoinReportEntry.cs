@@ -22,6 +22,17 @@ namespace GenerateDynamicSql.Models.Join
         public string? Alias { get; init; }
 
         /// <summary>
+        /// Gets the identifiers of the joined table source as written when
+        /// available. For named tables and schema-object table-valued functions
+        /// this preserves the written identifiers; for table variables it
+        /// contains the variable name; for derived tables it contains the alias
+        /// when available. Other recognized source kinds may expose an empty
+        /// list.
+        /// </summary>
+        public IReadOnlyList<string> TableIdentifiers { get; init; }
+            = Array.Empty<string>();
+
+        /// <summary>
         /// Gets the JOIN type.
         /// </summary>
         public SqlJoinType JoinType { get; init; }

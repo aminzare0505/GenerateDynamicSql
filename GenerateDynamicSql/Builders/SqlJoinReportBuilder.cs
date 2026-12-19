@@ -28,6 +28,7 @@ namespace GenerateDynamicSql.Builders
                 {
                     TableName = join.TableName,
                     Alias = join.Alias,
+                    TableIdentifiers = join.TableIdentifiers,
                     JoinType = join.JoinType,
 
                     HasJoinCondition = join.HasJoinCondition,

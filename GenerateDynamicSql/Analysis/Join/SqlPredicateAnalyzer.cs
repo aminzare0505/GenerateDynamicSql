@@ -128,11 +128,12 @@ namespace GenerateDynamicSql.Analysis.Join
             }
 
             var leafReferences = FragmentReferenceCollector.Collect(expression);
+            var predicateType = GetPredicateType(expression);
 
             return _collector.AddPredicate(
                 _scopeId,
                 parentPredicateId,
-                GetPredicateType(expression),
+                predicateType,
                 SqlLogicalOperator.None,
                 isNegated: false,
                 expression,
@@ -142,8 +143,8 @@ namespace GenerateDynamicSql.Analysis.Join
                 leafReferences.ParameterReferences,
                 leafReferences.HasUnqualifiedColumnReferences,
                 Array.Empty<string>(),
-                ResolveStatus(leafReferences),
-                ResolveConfidence(leafReferences));
+                ResolveStatus(leafReferences, predicateType),
+                ResolveConfidence(leafReferences, predicateType));
         }
 
         private static SqlPredicateType GetPredicateType(
@@ -164,10 +165,14 @@ namespace GenerateDynamicSql.Analysis.Join
         }
 
         private static SqlAnalysisStatus ResolveStatus(
-            FragmentReferences references)
+            FragmentReferences references,
+            SqlPredicateType predicateType = SqlPredicateType.LogicalGroup)
         {
             if (references.HasUnqualifiedColumnReferences)
                 return SqlAnalysisStatus.Ambiguous;
+
+            if (predicateType == SqlPredicateType.Other)
+                return SqlAnalysisStatus.RequiresManualReview;
 
             if (references.ContainsSubquery)
                 return SqlAnalysisStatus.PartiallyAnalyzed;
@@ -176,9 +181,13 @@ namespace GenerateDynamicSql.Analysis.Join
         }
 
         private static SqlAnalysisConfidence ResolveConfidence(
-            FragmentReferences references)
+            FragmentReferences references,
+            SqlPredicateType predicateType = SqlPredicateType.LogicalGroup)
         {
             if (references.HasUnqualifiedColumnReferences)
+                return SqlAnalysisConfidence.Low;
+
+            if (predicateType == SqlPredicateType.Other)
                 return SqlAnalysisConfidence.Low;
 
             if (references.ContainsSubquery)

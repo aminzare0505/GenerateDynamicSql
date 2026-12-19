@@ -23,7 +23,8 @@ namespace GenerateDynamicSql.Models.Join
         /// <summary>
         /// Gets the target table name. When the target is written as an alias
         /// that resolves to a table in the FROM clause, this is the resolved
-        /// base table name.
+        /// base table name. For a table-variable target this is the variable
+        /// name including its leading marker, for example <c>@t</c>.
         /// </summary>
         public string? TargetTableName { get; init; }
 
@@ -34,7 +35,18 @@ namespace GenerateDynamicSql.Models.Join
         public string? TargetAlias { get; init; }
 
         /// <summary>
+        /// Gets the kind of the data-modification target source. Named tables
+        /// use <see cref="SqlTableSourceKind.NamedTable"/> and table variables
+        /// use <see cref="SqlTableSourceKind.TableVariable"/> so consumers can
+        /// distinguish them even when both expose a name.
+        /// </summary>
+        public SqlTableSourceKind TargetSourceKind { get; init; }
+            = SqlTableSourceKind.Unknown;
+
+        /// <summary>
         /// Gets the target identifiers exactly as written in the statement.
+        /// For a table-variable target this is the variable name including its
+        /// leading marker.
         /// </summary>
         public IReadOnlyList<string> TargetIdentifiers { get; init; }
             = Array.Empty<string>();
@@ -66,11 +78,30 @@ namespace GenerateDynamicSql.Models.Join
         public bool HasSetClause { get; init; }
 
         /// <summary>
-        /// Gets the assignment target columns of the SET clauses, in source
-        /// order, formatted as dotted names.
+        /// Gets the target columns of the SET clauses, in source order,
+        /// formatted as dotted names. Assignment SET clauses contribute their
+        /// assignment target column; function-call SET clauses (for example an
+        /// XML <c>.modify()</c> call) contribute their call-target column when
+        /// the target is a multi-part identifier.
         /// </summary>
         public IReadOnlyList<string> SetClauseColumns { get; init; }
             = Array.Empty<string>();
+
+        /// <summary>
+        /// Gets whether the statement contains any function-call SET clauses
+        /// (for example <c>column.modify(...)</c>). These clauses have mutator
+        /// syntax distinct from simple assignments and must be preserved
+        /// conservatively by consumers.
+        /// </summary>
+        public bool HasFunctionCallSetClauses { get; init; }
+
+        /// <summary>
+        /// Gets whether a function-call SET clause target column could not be
+        /// represented because ScriptDom supplied no multi-part call-target
+        /// identifier (or no mutator function call). When true the statement
+        /// was not fully analyzed.
+        /// </summary>
+        public bool HasUnresolvedSetClauseColumns { get; init; }
 
         /// <summary>
         /// Gets the number of JOINs analyzed in the statement's own FROM

@@ -33,6 +33,10 @@ namespace GenerateDynamicSql.Analysis.Join
                 Tables.Add(new SqlScopeTableInfo
                 {
                     TableName = tableName,
+                    TableIdentifiers = node.SchemaObject?.Identifiers
+                        ?.Select(x => x.Value)
+                        .ToArray()
+                        ?? Array.Empty<string>(),
                     Alias = alias,
                     IsDerivedTable = false,
                     SourceKind = SqlTableSourceKind.NamedTable
@@ -53,6 +57,7 @@ namespace GenerateDynamicSql.Analysis.Join
                 Tables.Add(new SqlScopeTableInfo
                 {
                     TableName = alias,
+                    TableIdentifiers = new[] { alias },
                     Alias = alias,
                     IsDerivedTable = true,
                     SourceKind = SqlTableSourceKind.DerivedTable
@@ -291,6 +296,7 @@ namespace GenerateDynamicSql.Analysis.Join
             Tables.Add(new SqlScopeTableInfo
             {
                 TableName = tableName,
+                TableIdentifiers = GetTableIdentifiers(node),
                 Alias = alias,
                 IsDerivedTable =
                     sourceKind is SqlTableSourceKind.DerivedTable,
@@ -375,6 +381,21 @@ namespace GenerateDynamicSql.Analysis.Join
                 VariableTableReference variable when
                     !string.IsNullOrWhiteSpace(variable.Variable?.Name) =>
                     new[] { variable.Variable!.Name },
+                QueryDerivedTable derived when
+                    !string.IsNullOrWhiteSpace(derived.Alias?.Value) =>
+                    new[] { derived.Alias!.Value },
+                InlineDerivedTable inline when
+                    !string.IsNullOrWhiteSpace(inline.Alias?.Value) =>
+                    new[] { inline.Alias!.Value },
+                BuiltInFunctionTableReference builtIn when
+                    !string.IsNullOrWhiteSpace(builtIn.Name?.Value) =>
+                    new[] { builtIn.Name!.Value },
+                GlobalFunctionTableReference global when
+                    !string.IsNullOrWhiteSpace(global.Name?.Value) =>
+                    new[] { global.Name!.Value },
+                VariableMethodCallTableReference method when
+                    !string.IsNullOrWhiteSpace(method.MethodName?.Value) =>
+                    new[] { method.MethodName!.Value },
                 _ => Array.Empty<string>()
             };
         }

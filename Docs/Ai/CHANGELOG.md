@@ -1,5 +1,121 @@
 # Changelog
 
+## 2026-12-19 — Analysis model readiness review and localized DML model completion
+
+### Findings
+
+- A readiness review of the reusable analysis model
+  (`SqlJoinUsageAnalysisResult` and related scope/predicate/fragment/parameter/
+  DML/JOIN types/collectors) for future Dynamic SQL and C# code generators found
+  the model largely adequate, with several concrete gaps:
+  - scopes had no root source offsets, so generators could not locate a scope
+    in the analyzed script without re-walking the AST;
+  - table sources/JOIN entries did not expose written identifiers (schema
+    qualification was lost from `SqlJoinInfo`);
+  - UPDATE `FunctionCallSetClause` (for example XML `column.modify(...)`) was
+    ignored by SET-column extraction, JOIN usage analysis, and parameter usage
+    analysis;
+  - UPDATE/DELETE table-variable targets (`VariableTableReference`) produced
+    empty DML target metadata, no scope table/exposed-name entry, no target
+    parameter usage, and no partial-analysis signal;
+  - `Other` leaf predicates used the same fragment status as known predicate
+    shapes, so unrecognized predicate forms could look `FullyAnalyzed`;
+  - generator-facing safety/status/limit semantics were spread across docs with
+    no single consumer contract, and `Docs/Ai/PROJECT_CONTEXT.md` was absent.
+- `OuterReferencedAliases` semantics were confirmed as direct-only: qualifiers
+  directly referenced in the scope's own column references that match enclosing
+  scope exposed aliases and are not shadowed locally. References inside nested
+  scopes are attributed to those scopes and are not propagated transitively;
+  direct references to any enclosing ancestor (including a grandparent) are
+  recorded. No code change was needed beyond documenting the exact semantics.
+
+### Changes
+
+- **Query scopes:** added `StartOffset` and `FragmentLength` to
+  `SqlQueryScopeInfo` (and collector `ScopeBuilder`), populated from the
+  registered root specification (`QuerySpecification`, `UpdateSpecification`,
+  or `DeleteSpecification`).
+- **Table identifiers:** added `TableIdentifiers` to `SqlScopeTableInfo`,
+  `SqlJoinInfo`, and `SqlJoinReportEntry`; populated in
+  `ScopeTableCollectorVisitor`, `SqlJoinUsageAnalyzer` join resolution, DML
+  target insertion, and mirrored through `SqlJoinReportBuilder`. XML docs
+  describe what is recorded for named/TVF/table-variable/derived/other sources.
+- **Function-call SET clauses:** `GetSetClauseColumns` now recognizes
+  `FunctionCallSetClause` and records dotted call-target identifiers (when the
+  call target is a `MultiPartIdentifierCallTarget`); added
+  `SqlDataModificationInfo.HasFunctionCallSetClauses` and
+  `HasUnresolvedSetClauseColumns`. Function-call SET arguments are analyzed for
+  JOIN usage (`IsUsedInSet`) and parameter usage (`Clause = Set`); any
+  function-call SET clause marks the scope `PartiallyAnalyzed`. Unresolved call
+  targets are flagged for manual review/preservation.
+- **Table-variable DML targets:** `ResolveDmlTarget` now supports
+  `VariableTableReference`, producing `TargetTableName = "@t"`,
+  `TargetIdentifiers = ["@t"]`, `TargetSourceKind = TableVariable`,
+  `IsTargetAliasResolved = false`; added
+  `SqlDataModificationInfo.TargetSourceKind`. Table-variable targets are added
+  to scope `Tables` (without duplicating existing FROM entries), exposed as
+  names for subquery/correlation visibility, collected as parameter usages
+  (`Clause = Other`), and mark the scope `PartiallyAnalyzed`.
+- **Predicates/fragments:** `SqlPredicateAnalyzer` now marks `Other` leaf
+  predicate fragments `RequiresManualReview`/`Low` (unqualified-column
+  ambiguity still takes precedence as `Ambiguous`/`Low`).
+- **Documentation:** created `Docs/Ai/PROJECT_CONTEXT.md` and
+  `Docs/Ai/ANALYSIS_MODEL_CODE_GENERATION_CONTRACT.md` (ten sections covering
+  entry points, safety invariants, status/confidence, scopes, JOINs,
+  predicates/fragments, UPDATE/DELETE/SET, parameters/parameterization,
+  consumer checklist, and deferred gaps). Updated
+  `Docs/Ai/JOIN_USAGE_ANALYSIS.md`, `Docs/Ai/JOIN_USAGE_ANALYSIS_GUIDE.md`,
+  `Docs/Ai/DATABASE_DATA_DICTIONARY.md`, and this changelog.
+
+### Preserved Behavior
+
+- Existing SELECT alias/qualifier/shadowing, own-ON vs other-ON usage,
+  derived-table correlation, DML target matching, and report one-to-one
+  mapping semantics are unchanged.
+- Optional-predicate detection remains restricted to the direct non-negated
+  `@p IS NULL OR ...` pattern; no predicate/fragment removal was introduced,
+  and `NOT` suppression is unchanged.
+- Scope status precedence is unchanged; new signals only feed the existing
+  precedence pipeline (for example an unqualified-column `Ambiguous` scope
+  still wins over a table-variable/DML partial signal).
+- Analysis model remains independent of report models; no database changes,
+  SQL execution, or automatic rewriting were introduced.
+
+### Verification
+
+- Built `GenerateDynamicSql/GenerateDynamicSql.csproj` with `dotnet build`
+  (output to a temporary directory): **0 errors**; only the two pre-existing
+  `CS8602` warnings in `Generation/StoredProcedureDynamicSqlGenerator.cs`
+  (lines 162 and 216).
+- Ran a temporary external harness outside the repository referencing the
+  built `GenerateDynamicSql.dll` and ScriptDom `180.154.0`: **89 checks passed,
+  0 failed**, covering SELECT/JOIN/report preservation, UPDATE SET RHS usage,
+  function-call SET columns/flags/usage/status, table-variable UPDATE and both
+  DELETE forms, table-variable target with FROM alias, `Other` predicate
+  manual-review status, optional-predicate behavior, multi-level outer
+  references (direct-only), alias shadowing, and MERGE manual review.
+- Temporary external harness/build outputs were removed afterward; no test
+  files, test-project files, or diagnostic runners were created, modified,
+  deleted, or run. No SQL was executed and no database was accessed.
+- Tracked build artifacts were restored to their committed state
+  (`git checkout -- GenerateDynamicSql/bin/Debug/net8.0/GenerateDynamicSql.dll
+  GenerateDynamicSql/bin/Debug/net8.0/GenerateDynamicSql.pdb`).
+
+### Documented Limitations (not implemented)
+
+- Full MERGE analysis, INSERT target/column metadata, `OUTPUT` clauses, comma
+  joins, parenthesized join groups, and non-named/non-derived table-source
+  internals remain unimplemented/partial as before.
+- `FunctionCallSetClause` support is conservative metadata/usage/flag only; it
+  does not model mutator semantics (e.g., XML method behavior), evaluation
+  order, return types, or expression call targets.
+- Table-variable targets are modeled for metadata/usage, but table-variable
+  body column schemas are not modeled.
+- DML target resolution covers named table references and table-variable
+  references only; other target forms retain empty/default metadata.
+- Unqualified columns, CTE/UNION lineage, dynamic SQL strings, and
+  case-sensitive collations remain unmodeled/ambiguous per existing docs.
+
 ## 2026-12-18 — Reusable analysis model and broader SQL construct coverage
 
 This entry records the Priority 3/4 expansion on top of the earlier

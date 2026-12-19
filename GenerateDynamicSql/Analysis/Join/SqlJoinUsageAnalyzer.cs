@@ -204,10 +204,7 @@ namespace GenerateDynamicSql.Analysis.Join
 
                     // The target table is visible to subqueries even when it is
                     // not repeated in the FROM clause.
-                    if (node.Target is NamedTableReference targetTable)
-                    {
-                        AddExposedNames(targetTable, localAliases);
-                    }
+                    AddTargetExposedNames(node.Target, localAliases);
 
                     var outerScopeAliases = new HashSet<string>(
                         _aliasScopes.SelectMany(scope => scope),
@@ -360,6 +357,8 @@ namespace GenerateDynamicSql.Analysis.Join
                     var tableCollector = new ScopeTableCollectorVisitor();
                     fromClause?.Accept(tableCollector);
 
+                    var targetIsTableVariable = false;
+
                     if (target is NamedTableReference namedTarget)
                     {
                         var targetTableName =
@@ -389,11 +388,47 @@ namespace GenerateDynamicSql.Analysis.Join
                                 tableCollector.Tables.Add(new SqlScopeTableInfo
                                 {
                                     TableName = targetTableName!,
+                                    TableIdentifiers = namedTarget.SchemaObject?.Identifiers
+                                        ?.Select(x => x.Value)
+                                        .ToArray()
+                                        ?? Array.Empty<string>(),
                                     Alias = targetAlias,
                                     IsDerivedTable = false,
                                     SourceKind = SqlTableSourceKind.NamedTable
                                 });
                             }
+                        }
+                    }
+                    else if (target is VariableTableReference variableTarget &&
+                             !string.IsNullOrWhiteSpace(variableTarget.Variable?.Name))
+                    {
+                        targetIsTableVariable = true;
+
+                        var targetTableName = variableTarget.Variable!.Name;
+                        var targetAlias = variableTarget.Alias?.Value;
+
+                        var alreadyPresent =
+                            tableCollector.Tables.Any(t =>
+                                !string.IsNullOrWhiteSpace(targetAlias)
+                                    ? string.Equals(
+                                        t.Alias,
+                                        targetAlias,
+                                        StringComparison.OrdinalIgnoreCase)
+                                    : string.Equals(
+                                        t.TableName,
+                                        targetTableName,
+                                        StringComparison.OrdinalIgnoreCase));
+
+                        if (!alreadyPresent)
+                        {
+                            tableCollector.Tables.Add(new SqlScopeTableInfo
+                            {
+                                TableName = targetTableName,
+                                TableIdentifiers = new[] { targetTableName },
+                                Alias = targetAlias,
+                                IsDerivedTable = false,
+                                SourceKind = SqlTableSourceKind.TableVariable
+                            });
                         }
                     }
 
@@ -409,12 +444,14 @@ namespace GenerateDynamicSql.Analysis.Join
                         localAliases,
                         queryUsesDistinct,
                         queryUsesAggregates,
-                        queryUsesTop);
+                        queryUsesTop,
+                        root.StartOffset,
+                        root.FragmentLength);
 
                     if (tableCollector.UnsupportedReferenceCount > 0)
                         _analysisModel.RecordScopeUnsupported(scopeId);
 
-                    if (tableCollector.HasPartialReference)
+                    if (tableCollector.HasPartialReference || targetIsTableVariable)
                         _analysisModel.RecordScopePartial(scopeId);
 
                     // Multiple direct FROM items represent a comma join or
@@ -546,7 +583,30 @@ namespace GenerateDynamicSql.Analysis.Join
                                 assignment.NewValue,
                                 SqlAnalysisClause.Set);
                         }
+                        else if (setClause is FunctionCallSetClause functionCallSet)
+                        {
+                            var parameters =
+                                functionCallSet.MutatorFunction?.Parameters;
+
+                            if (parameters == null)
+                                continue;
+
+                            foreach (var parameter in parameters)
+                            {
+                                CollectParameterUsages(
+                                    scopeId,
+                                    parameter,
+                                    SqlAnalysisClause.Set);
+                            }
+                        }
                     }
+
+                    // A table-variable target (for example UPDATE @t ...) is
+                    // also a variable reference in this scope.
+                    CollectParameterUsages(
+                        scopeId,
+                        node.Target,
+                        SqlAnalysisClause.Other);
 
                     CollectParameterUsages(
                         scopeId,
@@ -697,6 +757,17 @@ namespace GenerateDynamicSql.Analysis.Join
                         node.Target,
                         node.FromClause);
 
+                    var setClauseColumns = GetSetClauseColumns(
+                        setClauses,
+                        out var hasFunctionCallSetClauses,
+                        out var hasUnresolvedSetClauseColumns);
+
+                    if (hasFunctionCallSetClauses ||
+                        hasUnresolvedSetClauseColumns)
+                    {
+                        _analysisModel.RecordScopePartial(scopeId);
+                    }
+
                     var joinCountBefore = _joins.Count;
 
                     if (node.FromClause != null)
@@ -728,6 +799,8 @@ namespace GenerateDynamicSql.Analysis.Join
                         StatementKind = statementKind,
                         TargetTableName = dmlTarget?.TableName,
                         TargetAlias = dmlTarget?.Alias,
+                        TargetSourceKind =
+                            dmlTarget?.SourceKind ?? SqlTableSourceKind.Unknown,
                         TargetIdentifiers = dmlTarget?.TargetIdentifiers
                             ?? Array.Empty<string>(),
                         IsTargetAliasResolved =
@@ -736,7 +809,10 @@ namespace GenerateDynamicSql.Analysis.Join
                         HasWhereClause = node.WhereClause != null,
                         HasTopClause = node.TopRowFilter != null,
                         HasSetClause = setClauses.Count > 0,
-                        SetClauseColumns = GetSetClauseColumns(setClauses),
+                        SetClauseColumns = setClauseColumns,
+                        HasFunctionCallSetClauses = hasFunctionCallSetClauses,
+                        HasUnresolvedSetClauseColumns =
+                            hasUnresolvedSetClauseColumns,
                         FromJoinCount = _joins.Count - joinCountBefore
                     });
                 }
@@ -871,15 +947,30 @@ namespace GenerateDynamicSql.Analysis.Join
                         ownJoinUsage.CurrentClause = JoinUsageClause.OrderBy;
                         AnalyzeFragment(context.OrderByClause, ownJoinUsage);
 
-                        // UPDATE SET right-hand side expressions
+                        // UPDATE SET right-hand side expressions and
+                        // function-call SET arguments. Assignment left-hand
+                        // sides are not analyzed as JOIN usage.
                         foreach (var setClause in context.SetClauses)
                         {
-                            if (setClause is not AssignmentSetClause assignment)
-                                continue;
-
                             ownJoinUsage.CurrentClause = JoinUsageClause.Set;
 
-                            AnalyzeFragment(assignment.NewValue, ownJoinUsage);
+                            if (setClause is AssignmentSetClause assignment)
+                            {
+                                AnalyzeFragment(assignment.NewValue, ownJoinUsage);
+                            }
+                            else if (setClause is FunctionCallSetClause functionCallSet)
+                            {
+                                var parameters =
+                                    functionCallSet.MutatorFunction?.Parameters;
+
+                                if (parameters == null)
+                                    continue;
+
+                                foreach (var parameter in parameters)
+                                {
+                                    AnalyzeFragment(parameter, ownJoinUsage);
+                                }
+                            }
                         }
 
                         // Other JOIN conditions
@@ -939,6 +1030,7 @@ namespace GenerateDynamicSql.Analysis.Join
                         _joins.Add(new SqlJoinInfo
                         {
                             TableName = tableName,
+                            TableIdentifiers = tableIdentifiers,
                             Alias = alias,
                             JoinType = joinType,
                             StatementKind = context.StatementKind,
@@ -1086,25 +1178,56 @@ namespace GenerateDynamicSql.Analysis.Join
                 }
 
                 private static IReadOnlyList<string> GetSetClauseColumns(
-                    IList<SetClause> setClauses)
+                    IList<SetClause> setClauses,
+                    out bool hasFunctionCallSetClauses,
+                    out bool hasUnresolvedSetClauseColumns)
                 {
                     var columns = new List<string>();
+                    hasFunctionCallSetClauses = false;
+                    hasUnresolvedSetClauseColumns = false;
 
                     foreach (var setClause in setClauses)
                     {
-                        if (setClause is not AssignmentSetClause assignment)
-                            continue;
+                        if (setClause is AssignmentSetClause assignment)
+                        {
+                            var identifiers = assignment.Column
+                                ?.MultiPartIdentifier
+                                ?.Identifiers;
 
-                        var identifiers = assignment.Column
-                            ?.MultiPartIdentifier
-                            ?.Identifiers;
+                            if (identifiers == null || identifiers.Count == 0)
+                                continue;
 
-                        if (identifiers == null || identifiers.Count == 0)
-                            continue;
+                            columns.Add(string.Join(
+                                ".",
+                                identifiers.Select(x => x.Value)));
+                        }
+                        else if (setClause is FunctionCallSetClause functionCallSet)
+                        {
+                            hasFunctionCallSetClauses = true;
 
-                        columns.Add(string.Join(
-                            ".",
-                            identifiers.Select(x => x.Value)));
+                            var callTarget = functionCallSet.MutatorFunction?.CallTarget;
+
+                            if (callTarget is not MultiPartIdentifierCallTarget
+                                multiPartTarget)
+                            {
+                                hasUnresolvedSetClauseColumns = true;
+                                continue;
+                            }
+
+                            var identifiers = multiPartTarget
+                                .MultiPartIdentifier
+                                ?.Identifiers;
+
+                            if (identifiers == null || identifiers.Count == 0)
+                            {
+                                hasUnresolvedSetClauseColumns = true;
+                                continue;
+                            }
+
+                            columns.Add(string.Join(
+                                ".",
+                                identifiers.Select(x => x.Value)));
+                        }
                     }
 
                     return columns;
@@ -1114,6 +1237,24 @@ namespace GenerateDynamicSql.Analysis.Join
                     TableReference? target,
                     FromClause? fromClause)
                 {
+                    if (target is VariableTableReference variableTarget)
+                    {
+                        var variableName = variableTarget.Variable?.Name;
+
+                        if (string.IsNullOrWhiteSpace(variableName))
+                            return null;
+
+                        return new DmlTargetContext
+                        {
+                            TableName = variableName,
+                            Alias = variableTarget.Alias?.Value,
+                            TargetIdentifiers = new[] { variableName! },
+                            ResolvedTableIdentifiers = new[] { variableName! },
+                            IsAliasResolved = false,
+                            SourceKind = SqlTableSourceKind.TableVariable
+                        };
+                    }
+
                     if (target is not NamedTableReference namedTable)
                         return null;
 
@@ -1168,7 +1309,8 @@ namespace GenerateDynamicSql.Analysis.Join
                         Alias = alias,
                         TargetIdentifiers = targetIdentifiers,
                         ResolvedTableIdentifiers = resolvedIdentifiers,
-                        IsAliasResolved = isAliasResolved
+                        IsAliasResolved = isAliasResolved,
+                        SourceKind = SqlTableSourceKind.NamedTable
                     };
                 }
 
@@ -1185,6 +1327,31 @@ namespace GenerateDynamicSql.Analysis.Join
                             x.Alias?.Value,
                             alias,
                             StringComparison.OrdinalIgnoreCase));
+                }
+
+                private static void AddTargetExposedNames(
+                    TableReference? target,
+                    HashSet<string> names)
+                {
+                    if (target is NamedTableReference namedTarget)
+                    {
+                        AddExposedNames(namedTarget, names);
+                        return;
+                    }
+
+                    if (target is not VariableTableReference variableTarget)
+                        return;
+
+                    var alias = variableTarget.Alias?.Value;
+
+                    if (!string.IsNullOrWhiteSpace(alias))
+                    {
+                        names.Add(alias);
+                        return;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(variableTarget.Variable?.Name))
+                        names.Add(variableTarget.Variable!.Name);
                 }
 
                 private static void AddExposedNames(
@@ -1296,6 +1463,9 @@ namespace GenerateDynamicSql.Analysis.Join
                         = Array.Empty<string>();
 
                     public bool IsAliasResolved { get; init; }
+
+                    public SqlTableSourceKind SourceKind { get; init; }
+                        = SqlTableSourceKind.Unknown;
 
                     public bool Matches(
                         string? joinAlias,
