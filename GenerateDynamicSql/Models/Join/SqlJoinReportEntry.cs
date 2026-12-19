@@ -62,9 +62,47 @@ namespace GenerateDynamicSql.Models.Join
         public bool IsUsedInOrderBy { get; init; }
 
         /// <summary>
+        /// Gets whether the table is used in an UPDATE SET clause right-hand
+        /// side expression.
+        /// </summary>
+        public bool IsUsedInSet { get; init; }
+
+        /// <summary>
+        /// Gets whether the analyzed clauses contain unqualified column
+        /// references that cannot be attributed to a table. This is an
+        /// ambiguity signal; it does not mark the JOIN as used, but it
+        /// contributes to <see cref="RequiresManualReview"/>.
+        /// </summary>
+        public bool HasUnqualifiedColumnReferences { get; init; }
+
+        /// <summary>
         /// Gets whether the table is used elsewhere.
         /// </summary>
         public bool IsUsedElsewhere { get; init; }
+
+        /// <summary>
+        /// Gets the statement kind that contains the JOIN.
+        /// </summary>
+        public SqlStatementKind StatementKind { get; init; }
+            = SqlStatementKind.Unknown;
+
+        /// <summary>
+        /// Gets whether the table is the target of an UPDATE or DELETE
+        /// statement.
+        /// </summary>
+        public bool IsDmlTarget { get; init; }
+
+        /// <summary>
+        /// Gets the data-modification target table name when the JOIN belongs
+        /// to an UPDATE or DELETE statement.
+        /// </summary>
+        public string? DmlTargetTableName { get; init; }
+
+        /// <summary>
+        /// Gets the data-modification target alias when the JOIN belongs to an
+        /// UPDATE or DELETE statement.
+        /// </summary>
+        public string? DmlTargetAlias { get; init; }
 
         /// <summary>
         /// Gets whether the table has any detected usage.
@@ -76,6 +114,8 @@ namespace GenerateDynamicSql.Models.Join
             IsUsedInGroupBy ||
             IsUsedInHaving ||
             IsUsedInOrderBy ||
+            IsUsedInSet ||
+            IsDmlTarget ||
             IsUsedElsewhere;
 
         /// <summary>
@@ -110,9 +150,32 @@ namespace GenerateDynamicSql.Models.Join
         public bool IsPotentialRemovalCandidate => !IsUsed;
 
         /// <summary>
+        /// Gets the unique identifier of the query scope containing this JOIN.
+        /// </summary>
+        public int ScopeId { get; init; }
+
+        /// <summary>
         /// Gets whether the joined source is a derived table.
         /// </summary>
         public bool IsDerivedTable { get; init; }
+
+        /// <summary>
+        /// Gets the kind of joined table source.
+        /// </summary>
+        public SqlTableSourceKind TableSourceKind { get; init; }
+            = SqlTableSourceKind.Unknown;
+
+        /// <summary>
+        /// Gets the analysis status for this JOIN.
+        /// </summary>
+        public SqlAnalysisStatus AnalysisStatus { get; init; }
+            = SqlAnalysisStatus.Unknown;
+
+        /// <summary>
+        /// Gets the confidence associated with <see cref="AnalysisStatus"/>.
+        /// </summary>
+        public SqlAnalysisConfidence AnalysisConfidence { get; init; }
+            = SqlAnalysisConfidence.Medium;
 
         /// <summary>
         /// Gets whether the joined source is a correlated derived table.
@@ -132,18 +195,22 @@ namespace GenerateDynamicSql.Models.Join
 
         /// <summary>
         /// Gets whether the JOIN requires manual review before removal.
-        /// This is true for unused JOINs when the JOIN lacks an ON condition,
-        /// can multiply rows, can filter left rows, involves derived tables,
-        /// or when the query uses DISTINCT, aggregates, or TOP.
+        /// This is true for unused JOINs in UPDATE or DELETE statements, when
+        /// the JOIN lacks an ON condition, can multiply rows, can filter left
+        /// rows, involves derived tables, the analyzed clauses contain
+        /// unqualified column references, or when the query uses DISTINCT,
+        /// aggregates, or TOP.
         /// </summary>
         public bool RequiresManualReview =>
             !IsUsed &&
             (
+                (StatementKind is SqlStatementKind.Update or SqlStatementKind.Delete) ||
                 !HasJoinCondition ||
                 CanMultiplyRows ||
                 CanFilterLeftRows ||
                 IsDerivedTable ||
                 IsCorrelatedDerivedTable ||
+                HasUnqualifiedColumnReferences ||
                 QueryUsesDistinct ||
                 QueryUsesAggregates ||
                 QueryUsesTop

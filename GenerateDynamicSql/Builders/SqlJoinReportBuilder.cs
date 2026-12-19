@@ -38,10 +38,23 @@ namespace GenerateDynamicSql.Builders
                     IsUsedInGroupBy = join.IsUsedInGroupBy,
                     IsUsedInHaving = join.IsUsedInHaving,
                     IsUsedInOrderBy = join.IsUsedInOrderBy,
+                    IsUsedInSet = join.IsUsedInSet,
+                    HasUnqualifiedColumnReferences =
+                        join.HasUnqualifiedColumnReferences,
                     IsUsedElsewhere = join.IsUsedElsewhere,
+
+                    StatementKind = join.StatementKind,
+                    IsDmlTarget = join.IsDmlTarget,
+                    DmlTargetTableName = join.DmlTargetTableName,
+                    DmlTargetAlias = join.DmlTargetAlias,
 
                     CanMultiplyRows = join.CanMultiplyRows,
                     CanFilterLeftRows = join.CanFilterLeftRows,
+
+                    ScopeId = join.ScopeId,
+                    TableSourceKind = join.TableSourceKind,
+                    AnalysisStatus = join.AnalysisStatus,
+                    AnalysisConfidence = join.AnalysisConfidence,
 
                     QueryUsesDistinct = join.QueryUsesDistinct,
                     QueryUsesAggregates = join.QueryUsesAggregates,
