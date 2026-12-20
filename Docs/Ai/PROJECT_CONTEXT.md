@@ -15,6 +15,10 @@ The repository is currently in the **analysis-model and readiness stage**:
 - The future **Dynamic SQL Generator** (`sp_executesql` body generation) and
   **C# Code Generator** are not implemented yet.
 - The analysis model is the shared input contract for both future consumers.
+- The proposed future Dynamic SQL Generator architecture (not implemented) is
+  documented in `Docs/Ai/DYNAMIC_SQL_GENERATOR_ARCHITECTURE.md`; existing
+  `Generation/` classes are legacy whole-body wrappers that do not consume the
+  analysis model.
 
 The analyzer never executes SQL, never touches a database, and never removes or
 rewrites JOINs, predicates, or SQL fragments.
@@ -143,6 +147,7 @@ generator-facing contract is `Docs/Ai/ANALYSIS_MODEL_CODE_GENERATION_CONTRACT.md
 | `Docs/Ai/JOIN_USAGE_ANALYSIS.md` | Detailed technical architecture, model semantics, supported constructs, limitations, performance notes. |
 | `Docs/Ai/JOIN_USAGE_ANALYSIS_GUIDE.md` | Operator/developer guide: invocation, field-by-field interpretation, examples, extension guide, troubleshooting. |
 | `Docs/Ai/ANALYSIS_MODEL_CODE_GENERATION_CONTRACT.md` | Ten-section readiness contract for future Dynamic SQL and C# generators. |
+| `Docs/Ai/DYNAMIC_SQL_GENERATOR_ARCHITECTURE.md` | Proposed (not implemented) Dynamic SQL Generator architecture: existing assessment, input/output contracts, modes, reconstruction/parameter safety, eligibility, validation, folder layout, phases, and decisions. |
 | `Docs/Ai/DML_JOIN_DIAGNOSTICS.md` | Recorded diagnostic scenarios and observations (reference, not tests). |
 | `Docs/Ai/DATABASE_DATA_DICTIONARY.md` | Confirms the analysis feature has no database schema/data impact. |
 | `Docs/Ai/CHANGELOG.md` | Chronological changes, findings, preserved behavior, verification, and limitations. |

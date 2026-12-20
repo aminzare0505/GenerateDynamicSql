@@ -1,5 +1,51 @@
 # Changelog
 
+## 2026-12-19 — Dynamic SQL Generator architecture and technical design (documentation only)
+
+### Changes
+
+- Created `Docs/Ai/DYNAMIC_SQL_GENERATOR_ARCHITECTURE.md` with 16 sections
+  covering architecture overview; assessment of existing `Generation/` code;
+  generator responsibilities as logical stages; input contract and
+  source-correspondence validation; generation modes (Mode A Preserve
+  Semantics initial, Mode B Parameter-Dependent Query Construction deferred,
+  Mode C Explicit Optimization deferred); hybrid preservation-first SQL
+  reconstruction strategy; parameter/SQL safety; eligibility/safety gates and
+  construct behavior matrix; SQL assembly and reparse validation; output and
+  diagnostics contract; unsupported constructs/limitations; C# Code Generator
+  compatibility; performance considerations; proposed folder structure;
+  implementation phases/dependencies; and decisions/alternatives with
+  approval-required items.
+- Updated `Docs/Ai/PROJECT_CONTEXT.md` to link the architecture document and
+  note that existing `Generation/` classes are legacy wrappers not consuming
+  the analysis model.
+- Updated this changelog.
+
+### Findings driving the design
+
+- Existing `StoredProcedureDynamicSqlGenerator` consumes legacy
+  `SqlParseResult`, wraps the whole body, hard-codes `@SQL`, unconditionally
+  rewrites `RETURN`, and has no analysis-model input, eligibility gates,
+  diagnostics, or output reparse; `StoredProcedureDynamicSqlGeneratorOld` is a
+  deprecated dead end (including a pre-existing nullable warning);
+  `DynamicSqlGenerator` ignores `IsOutput`, lacks validation/source context,
+  and conflicts by name with a future public entry point; `DynamicSqlBuilder`
+  is entirely commented out.
+- The Analysis Model lacks raw script text, procedure wrapper/body boundaries,
+  and `RETURN` metadata; the proposed request supplies only source/procedure
+  metadata not duplicated in the model, and `RETURN` initially requires
+  manual review.
+
+### Preserved Behavior / Verification
+
+- Documentation-only change: no production classes, Analyzer, Analysis Model,
+  legacy generator, test file, or diagnostic runner was created, modified,
+  deleted, or run. No SQL was executed and no database was accessed. No
+  build was required.
+- Legacy generation/parsing public APIs remain unchanged; the future design
+  uses new separate `Generation/DynamicSql` and `Models/DynamicSql` namespaces
+  and leaves `SqlJoinUsageAnalysisResult` and report models untouched.
+
 ## 2026-12-19 — Analysis model readiness review and localized DML model completion
 
 ### Findings
