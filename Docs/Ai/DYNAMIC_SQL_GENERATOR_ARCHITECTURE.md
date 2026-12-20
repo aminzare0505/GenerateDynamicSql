@@ -1,14 +1,23 @@
 # Dynamic SQL Generator — Architecture and Technical Design
 
-Last updated: 2026-12-19
+Last updated: 2026-12-20
 
-Status: **proposed architecture only**. No Dynamic SQL Generator, C# Code
-Generator, analyzer, analysis-model, or legacy-generator code is changed or
-implemented by this document. Existing behavior is unchanged.
+Status: **Phase 1 (Mode A, preservation-only) implemented 2026-12-20.**
+`DynamicSqlGenerationPipeline` and its public contracts now implement the
+design in this document (initial release: Mode A only). Mode B, Mode C, and
+the future C# Code Generator remain proposed/deferred. The Analyzer, Analysis
+Model, and legacy generator/parsing APIs are unchanged. Sections below retain
+the approved design rationale, including the 2026-12-20 execution-scope
+feasibility review and conservative preserve-semantics eligibility rules
+(Section 8A). For implemented API usage, see
+`Docs/Ai/DYNAMIC_SQL_GENERATOR_USAGE.md`.
 
 Related documents:
 
 - `Docs/Ai/PROJECT_CONTEXT.md` — repository orientation and working rules.
+- `Docs/Ai/DYNAMIC_SQL_GENERATOR_USAGE.md` — concise developer usage guide for
+  the implemented Phase 1 generator (API, request, gates, parameter transfer,
+  body preservation, diagnostics, validation guarantees/limitations).
 - `Docs/Ai/ANALYSIS_MODEL_CODE_GENERATION_CONTRACT.md` — generator-facing
   analysis-model contract, safety invariants, and documented gaps.
 - `Docs/Ai/JOIN_USAGE_ANALYSIS.md` — analyzer/model semantics, limitations,
@@ -17,7 +26,9 @@ Related documents:
 
 Labels used below:
 
-- **Existing** — present in the repository today.
+- **Existing** — present in the repository before the Phase 1 implementation.
+- **Implemented** — present in the repository for Phase 1 (Mode A,
+  preservation-only, 2026-12-20).
 - **Proposed** — design to be implemented in a future task.
 - **Safe decision** — follows from project rules and the analysis contract.
 - **Approval-required** — a public API/product decision to confirm before
@@ -29,7 +40,11 @@ Labels used below:
 The generator transforms an analyzed SQL Server stored procedure into a
 parameterized Dynamic SQL representation (`sp_executesql`) while preserving
 SQL semantics. The Analyzer and Analysis Model remain unchanged and do not
-depend on the Generator.
+depend on the Generator. **Phase 1 (Mode A) is implemented** in
+`Generation/DynamicSql/` with public contracts in `Models/DynamicSql/` and
+`Models/Results/DynamicSql/`; the stages below map to
+`DynamicSqlGenerationPipeline` and internal components. See
+`Docs/Ai/DYNAMIC_SQL_GENERATOR_USAGE.md` for implemented behavior.
 
 ```text
 Stored procedure SQL + Analysis Model snapshot + StoredProcedure metadata
@@ -39,7 +54,7 @@ Stored procedure SQL + Analysis Model snapshot + StoredProcedure metadata
                     |
    1 input validation
    2 analysis-model validation
-   3 eligibility assessment
+   3 eligibility assessment (analysis status + execution-scope gates, Section 8A)
    4 SQL structure planning
    5 fragment selection / preservation
    6 parameter declaration and binding planning
@@ -65,7 +80,10 @@ Non-negotiable architectural principles (**safe decisions**):
    SQL. All transformations are explicit, authorized, and proven.
 4. **Fail closed.** Partial, ambiguous, unsupported, or unknown analysis is
    preserved with warnings or rejected/manual-review; never silently treated
-   as fully supported.
+   as fully supported. Execution-scope eligibility (Section 8A) is a separate
+   hard gate: the Analysis Model alone is not sufficient for scope-sensitive
+   constructs or complete parameter closure, so the generator performs a
+   full-source AST eligibility/closure scan that can only narrow eligibility.
 5. **All runtime values stay parameterized.** Only generator-emitted trusted
    SQL text (from preserved spans or templates) is written to dynamic SQL
    literals; parameter values are never concatenated.
@@ -194,6 +212,10 @@ public sealed class DynamicSqlStoredProcedureInfo
     public required int BodyStartOffset { get; init; }
     public required int BodyLength { get; init; }
     public string? ExpectedSourceHash { get; init; } // optional SHA-256 hex
+    // Added by Section 8A scope review (approval-required): creation-time
+    // module SET options from catalog metadata; null = unknown -> manual review.
+    public bool? AnsiNullsOn { get; init; }
+    public bool? QuotedIdentifierOn { get; init; }
 }
 ```
 
@@ -212,13 +234,21 @@ compiling options/policies into the Analysis Model.)
   over `OriginalScript`; it detects accidental script changes between request
   creation and generation but cannot cryptographically tie an arbitrary
   analysis object to a script because the analyzer does not emit a hash.
+  `AnsiNullsOn`/`QuotedIdentifierOn` are **proposed additions from the
+  Section 8A execution-scope review**, supplied by the caller from database
+  catalog metadata (they are captured at procedure creation and are not
+  recoverable from the script or Analysis Model); `null` means unknown and
+  causes `RequiresManualReview` for initial Mode A.
 - `Options` (**proposed**): `Mode` (`PreserveSemantics` initially; Mode B
   options added later), `ValidateOutput` (always true in practice; no opt-out
   exposed), `ChunkLargeSqlLiterals` (default true), `IncludeSourceMappings`
   (default true/false pending approval), generated-variable prefix (default
-  `@__GDS_`), and optional future `SelectedOptionalPredicateIds` for Mode B.
-  Options may narrow generation but may not bypass validation, eligibility,
-  or safety gates.
+  `@__GDS_`), `CallerPermissionsVerified` (Section 8A proposed addition;
+  default `false`; explicit operator acknowledgement that callers have the
+  permissions the dynamic batch will require because ownership chaining does
+  not apply to dynamic SQL), and optional future
+  `SelectedOptionalPredicateIds` for Mode B. Options may narrow generation
+  but may not bypass validation, eligibility, or safety gates.
 
 ### Verifying analysis corresponds to original SQL
 
@@ -266,6 +296,13 @@ generator never infers an optimization mode from analysis flags.
 ### Mode A — Preserve Semantics (initial release)
 
 - Default and only mode recommended for the first implementation.
+- **Whole-body only (Section 8A):** the request body span must be the complete
+  `StatementList` of a single procedure wrapper; partial-body extraction and
+  splitting are out of scope. Recognition of scope-sensitive constructs
+  (identity/rowcount/error/module functions, variables/parameters,
+  temp/table/cursor objects, control flow, transactions, SET options,
+  permissions) and the corresponding fail-closed eligibility gates are defined
+  in Section 8A and take precedence over the generic preserving rules.
 - Preserves the original procedure behavior: no JOIN removal, no predicate
   removal, no Boolean logic change, no NULL/three-valued-logic change, no JOIN
   type changes, no parameter reordering/dropping, no clause reordering.
@@ -412,6 +449,14 @@ or inspect runtime values.
   bound as `sp_executesql` parameters. They must not be hoisted out or split
   across the dynamic SQL literal. Any future partial-body reconstruction that
   would change their scope requires manual review/rejection.
+- **Parameter closure (full-source scan required):** `SqlParameterAnalysisInfo.Usages`
+  only covers the analyzed query/DML clauses; it does not cover `SET @x = ...`,
+  `INSERT ... VALUES`, `IF`/`WHILE` conditions, `EXEC` arguments, `PRINT`,
+  `RAISERROR`/`THROW`, `WAITFOR`, `RETURN`, `FETCH ... INTO`, cursor
+  statements, or nested dynamic-SQL construction/bindings (and `SELECT @p`
+  without `FROM` is not registered as a query scope). Therefore the generator
+  must run the full-body AST closure scan described in Section 8A; the model
+  alone cannot prove closure.
 - **Reference-only entries (`ReferenceOnly`, `IsDeclared == false`):** cannot
   be declared for the dynamic batch because type metadata is absent. If such
   a variable is referenced from within the dynamic SQL and is not a
@@ -423,7 +468,10 @@ or inspect runtime values.
   parameter definitions have no defaults); the original procedure header
   remains the source of defaults. Types not representable from structured
   metadata (e.g., unsupported/unknown parameter kinds or missing `DataType`)
-  require manual review.
+  require manual review. Table-valued parameters, cursor-typed parameters, and
+  user-defined type parameters need extra metadata/classification that the
+  model does not currently expose; initial handling is `RequiresManualReview`
+  per Section 8A.
 
 ### Declarations, bindings, and naming
 
@@ -507,6 +555,15 @@ Overall result statuses remain distinct (Section 10). Hard gates are fixed:
 request options cannot lower them. A single `RequiresManualReview` or
 `Rejected` gate produces no `GeneratedSql`.
 
+**Section 8A gates are additional hard gates:** every request must also pass
+the execution-scope, whole-body invariant, module SET-option, and
+permission-verification gates in Section 8A before the analysis-status rules
+below are applied. A known scope-induced semantic change is always
+`RequiresManualReview` (never downgraded to a warning); warnings are reserved
+for constructs preserved by the whole-body invariant and for preserved
+partial/opaque analysis. Eligible scope-sensitive constructs are recorded in
+Section 8A's construct inventory and decision table.
+
 ### Base rules
 
 - **Request/input/model validity:** null/empty script, non-procedure input,
@@ -555,10 +612,391 @@ request options cannot lower them. A single `RequiresManualReview` or
 | `RETURN` statements | `RequiresManualReview` initially (not modeled; automatic rewrite not carried forward) | Not supported; manual review |
 | Unresolved/reference-only variable requiring binding or missing parameter type metadata | `RequiresManualReview` (no SQL) | `RequiresManualReview` |
 | Procedure `OUTPUT` parameters (`IsOutput` modeled) | Preserve `OUTPUT` modifier and binding | Preserve `OUTPUT` in variants |
+| Execution-scope constructs (Section 8A: identity/module/error functions, temp/table/cursor objects, control flow, transactions, SET options, nested dynamic/EXEC, permissions) | Gate per Section 8A inventory: preserved-by-whole-body → `ReadyWithWarnings`; known scope-induced semantic change or unverifiable precondition → `RequiresManualReview` (no SQL); not eligible automatically | No automatic transform; per-variant scope re-validation required before any future support |
+| Creation-time module SET options (`ANSI_NULLS`, `QUOTED_IDENTIFIER`) or caller-permission/ownership-chaining precondition | Missing metadata or unverified permissions → `RequiresManualReview` (no SQL); verified metadata + acknowledgement required for initial Mode A | Same precondition per generated procedure |
+| Table-valued, cursor-typed, or unknown user-defined-type procedure parameters | `RequiresManualReview` initially (model lacks READONLY/table-type/`VARYING`/type-kind metadata) | Not supported until model/metadata extension |
 
 All warnings/manual-review decisions carry structured diagnostic entries with
 scope/fragment/predicate IDs where available; statuses are never silently
 upgraded to success.
+
+## 8A. Execution-Scope Semantics and Conservative Preserve-Semantics Eligibility (Feasibility Review)
+
+Added 2026-12-20. Status: **proposed feasibility review and eligibility design;
+no code implemented**. This section determines whether executing a stored
+procedure body through `sys.sp_executesql` preserves original SQL Server
+behavior. It refines Sections 4, 5, 7, 8, 9 and 11; where a gate here conflicts
+with a generic Mode A preserve-all statement, this section's fail-closed gate
+wins.
+
+### 8A.1 Feasibility conclusion
+
+- Whole-body preservation (calling `sp_executesql` with the complete procedure
+  body as one dynamic batch) is **conditionally viable** for a conservative
+  subset of procedures, **not** universally semantics-preserving. Moving the
+  body changes the execution scope from a named module to a separate anonymous
+  batch that is compiled at execution time. Statements wholly inside the moved
+  body keep their relative order and share one batch, which preserves many
+  behaviors, but anything that observes the module boundary, module identity,
+  creation-time settings, permissions/ownership chaining, or entry/exit state
+  can differ.
+- **The Analysis Model alone is not sufficient** to decide eligibility or
+  parameter closure. Model parameter usages cover only analyzed query/DML
+  clauses and omit several statement kinds (Section 7), and the model has no
+  data for control flow, transactions, cursors, temporary tables in the main
+  analysis result, global variables/functions, module SET options, or
+  permissions. The generator must reparse `OriginalScript` (already required
+  for source correspondence) and run a full AST **scope-sensitivity and
+  closure scan** over the procedure wrapper and body. That scan is fail-closed
+  verification, not a replacement analyzer: it may only narrow eligibility and
+  validate closure; it must not derive or rewrite analysis semantics. No
+  Analyzer/Analysis Model change is required or made here.
+- Syntax validation (Section 9) remains necessary but is **not** semantic
+  proof. Warnings are emitted only for constructs preserved by the whole-body
+  invariant (and existing preserved partial/opaque analysis). Every **known**
+  scope-induced semantic change is a `RequiresManualReview` hard gate with no
+  generated SQL; warnings never mask a known semantic change.
+- Recommended initial Mode A scope: complete whole-body script only, with
+  (a) the full-source scope-sensitivity/closure AST scan, (b) caller-supplied
+  module SET metadata (`ANSI_NULLS`, `QUOTED_IDENTIFIER`), (c) explicit
+  caller-permission/ownership-chaining verification, and (d) the construct
+  gates in 8A.5. Partial-body extraction remains out of scope.
+
+### 8A.2 Execution-scope semantics of `sp_executesql`
+
+Verified from SQL Server documentation/behavior (references in 8A.8); no SQL
+was executed for this review.
+
+- **Separate compilation batch/scope:** the `sp_executesql` statement string is
+  not compiled until the `sp_executesql` call executes; it is compiled and run
+  as a separate execution plan/batch with EXECUTE-like name scope and database
+  context. The dynamic batch cannot reference variables declared in the calling
+  batch, and local variables/cursors declared inside it are not visible to the
+  calling batch. Database context changes (`USE`) last only to the end of the
+  `sp_executesql` statement. Whole-body wrapping aligns the batch boundary with
+  the original procedure-body boundary for statements inside the body, but not
+  for module identity, creation-time settings, or permissions.
+- **Variables/parameters:** the dynamic batch shares no variable scope with the
+  outer procedure; values transfer only through explicit `sp_executesql`
+  parameter declarations/bindings (`OUTPUT` returns scalar values on normal
+  completion). Table variables declared in the body cannot be passed as
+  parameters and stay inside the batch; table-valued parameters can be passed
+  only as typed `READONLY` input using a user-defined table type; cursor
+  variables/parameters are not ordinary scalar bindings.
+- **Temporary objects:** a local temporary table (`#t`) created in a module is
+  visible in all inner scopes that module invokes, but a local temporary table
+  created inside a dynamic batch is dropped when that dynamic batch exits and
+  is not visible to the calling batch. Moving the complete body into one batch
+  keeps creation/use/drop/lifetime aligned with the original module exit;
+  nested dynamic SQL that creates a temp table cannot expose it to the outer
+  body in either the original or wrapped procedure. Session-scoped `##t`
+  behaves like the original procedure. Partial-body extraction would break
+  these rules.
+- **Module identity and error context:** the dynamic batch is not the named
+  procedure. `@@PROCID`/`OBJECT_NAME(@@PROCID)` no longer identify the original
+  module (commonly NULL in the dynamic batch); `ERROR_PROCEDURE()` returns NULL
+  for errors originating in the dynamic batch; `ERROR_LINE()` is relative to
+  the dynamic batch text, not the procedure script; `@@NESTLEVEL` increases
+  (docs: `sp_executesql` returns `2 + current nesting level`). Error
+  number/severity/state/message inside a same-batch `TRY...CATCH` are
+  preserved.
+- **Entry/exit state:** `@@ROWCOUNT` and `@@ERROR` are reset per statement and
+  a same-batch sequence is preserved; however, entry values differ because the
+  generated wrapper executes declarations/assignments before the dynamic batch,
+  and non-aborting inner errors do not leave the caller's `@@ERROR` set
+  (`sp_executesql` returns its own success/failure code). `RETURN <value>` is
+  not allowed inside dynamic SQL (Msg 178: a RETURN statement with a return
+  value cannot be used in this context); bare `RETURN` exits only the dynamic
+  batch, and the inner return value is not propagated as the module return
+  code.
+- **Permissions/ownership chaining:** a dynamic-SQL batch is not owned by the
+  procedure owner; ownership chaining does not apply to objects referenced in
+  dynamic SQL, so permission checks fall back to the current execution context
+  (which `sp_executesql` itself does not change). A procedure that works for a
+  caller holding only `EXECUTE` on the procedure can fail after conversion
+  unless the caller has the required object permissions or another permission
+  mechanism (for example signing/certificate deployment configuration) is in
+  place. Caller permissions/catalog ownership are not statically knowable from
+  the script/model.
+- **SET options:** stored procedures capture `SET ANSI_NULLS` and
+  `SET QUOTED_IDENTIFIER` at creation time and use those captured settings;
+  other SET options run with execute-time/session settings. SET statements run
+  inside a procedure or dynamic batch are restored when that procedure/batch
+  returns. For a nested batch using `sp_executesql`/`EXEC()`, parsing begins
+  with the session `QUOTED_IDENTIFIER` setting, or with the containing stored
+  procedure's setting when nested inside a procedure; a
+  `SET QUOTED_IDENTIFIER` inside the nested batch changes parsing from that
+  point while leaving the session setting unchanged. Thus generated procedures
+  must be created with the original module's captured settings, and
+  `SET ANSI_NULLS`/`SET QUOTED_IDENTIFIER` statements inside the body cannot be
+  assumed to behave as they did in static procedure code.
+- **Compilation/object resolution:** the dynamic batch is compiled as a unit at
+  execution time; compile-time/schema/object-resolution errors and deferred
+  name resolution can surface differently than in a procedure, and a
+  same-batch compile error is not catchable by a same-batch `TRY...CATCH`.
+  Schema state and compile behavior are not statically verifiable.
+
+### 8A.3 Scope-sensitive construct inventory and detection capabilities
+
+Legend for detection columns: **Reliable** = source AST node/property
+unambiguously identifies the construct (verified against installed ScriptDom
+`180.154.0`, T-SQL 160 parser); **Partial** = detectable with additional
+context/classification and completeness caveats; **Unsupported** = not
+representable/verifiable from the current model/source alone. "Model" is the
+existing `SqlJoinUsageAnalysisResult`/`Analysis` contract; "AST" is the
+proposed generator-side full-source scan. Gate outcomes are defined in 8A.5.
+
+#### 8A.3.1 Identity, scope, session and error functions
+
+| Construct | Whole-body effect | AST detection (verified node) | Model today | Gate / action | Model gap |
+| --- | --- | --- | --- | --- | --- |
+| `SCOPE_IDENTITY()` | Preserved for whole-body: insert and read stay in the same dynamic-batch scope; unsafe only if body is split (out of scope) | Reliable: `FunctionCall` + `FunctionName` Identifier | Unsupported | `ReadyWithWarnings` (whole-body invariant) | No function/scope-construct metadata |
+| `IDENT_CURRENT()` | Preserved: table-global, not scope/session dependent | Reliable: `FunctionCall` | Unsupported | `Ready` | Same |
+| `@@IDENTITY` | Preserved: session-wide; original trigger/deprecation sensitivity unchanged | Reliable: `GlobalVariableExpression` (`Name` includes `@@`) | Unsupported | `ReadyWithWarnings` | Same |
+| `@@ROWCOUNT` | Statement sequence preserved inside batch; entry-reaching read differs because wrapper executes before batch | Reliable: `GlobalVariableExpression` | Unsupported | Entry-reaching occurrence → `RequiresManualReview`; otherwise `ReadyWithWarnings` | Same |
+| `@@ERROR` | Statement-adjacent use preserved inside batch; entry-reaching read differs; non-aborting inner errors do not set caller `@@ERROR` | Reliable: `GlobalVariableExpression` | Unsupported | Entry-reaching occurrence → `RequiresManualReview`; otherwise `ReadyWithWarnings`; caller boundary documented limitation | Same |
+| `@@PROCID` | Module identity changes: dynamic batch is not the named procedure (commonly NULL) | Reliable: `GlobalVariableExpression` | Unsupported | `RequiresManualReview` | Same |
+| `@@NESTLEVEL` | Value increases via `sp_executesql` (2 + current nesting level); nested calls/dynamic increase further | Reliable: `GlobalVariableExpression` | Unsupported | `RequiresManualReview` | Same |
+| `ERROR_PROCEDURE()` | Null/different for errors originating in dynamic batch; nested-callee-origin cases cannot be reliably classified | Reliable: `FunctionCall` | Unsupported | `RequiresManualReview` | Same |
+| `ERROR_LINE()` | Relative to dynamic batch text, not procedure script line numbers | Reliable: `FunctionCall` | Unsupported | `RequiresManualReview` | Same |
+| `ERROR_MESSAGE()`, `ERROR_NUMBER()`, `ERROR_SEVERITY()`, `ERROR_STATE()` | Preserved when caught in same-batch `TRY...CATCH` | Reliable: `FunctionCall` | Unsupported | `ReadyWithWarnings` | Same |
+| `@@TRANCOUNT`, `XACT_STATE()` | Session transaction state preserved inside whole body; error/rollback boundary residual limitation | Reliable: `GlobalVariableExpression` / `FunctionCall` | Unsupported | `ReadyWithWarnings` | Same |
+| `@@FETCH_STATUS`, `CURSOR_STATUS()` | Preserved for cursors created/used wholly inside body (same batch) | Reliable: `GlobalVariableExpression` / `FunctionCall` | Unsupported | `ReadyWithWarnings` | Same |
+| `@@OPTIONS`, `CONTEXT_INFO()`, `SESSION_CONTEXT()`, `@@SPID`, `ORIGINAL_LOGIN()`, `SYSTEM_USER`, `SUSER_SNAME()`, `USER_NAME()`, `HAS_PERMS_BY_NAME()` | Session/context values preserved when creation-time SET metadata and permissions are verified; security context unchanged by `sp_executesql` | Reliable: `GlobalVariableExpression` / `FunctionCall` / `ParameterlessCall` (verified for `ORIGINAL_LOGIN`, `SYSTEM_USER`) | Unsupported | `ReadyWithWarnings` subject to module SET and permission gates | Same |
+
+#### 8A.3.2 Variables, parameters and type transfer
+
+| Construct | Whole-body effect / transfer rule | AST detection | Model today | Gate / action | Model gap |
+| --- | --- | --- | --- | --- | --- |
+| Scalar procedure parameters (built-in types, plus system alias `sysname`) | Declare/bind in `sp_executesql` with preserved name spelling/type/length/MAX/precision/scale/`OUTPUT`; values and assignments preserved; defaults stay in outer header | Reliable: `ProcedureParameter` (`VariableName`, `DataType`, `Modifier`, `Nullable`, `Value`); scalar vs `UserDataTypeReference` | Partial: names/types/`IsOutput`/defaults present; no declaration offsets; usages clause-limited | `Ready` after full AST closure and declaration-snippet parse validation | Complete variable-reference inventory; declaration offsets; user-defined type kind |
+| Scalar `OUTPUT` parameters | `@p <type> OUTPUT` definition and `@p = @p OUTPUT` binding preserve values on normal completion; TVP cannot be `OUTPUT`; abort-path output state residual limitation | Reliable: `ProcedureParameter.Modifier = Output` | Partial (`IsOutput` modeled) | `Ready` when scalar binding valid | Same |
+| User-defined alias/CLR/unknown type parameters | Type text alone cannot distinguish alias type from table type; emit only validated structured metadata | Partial: `UserDataTypeReference`; table-type nature needs catalog metadata | Partial (text only) | `RequiresManualReview` initially unless caller metadata/type kind supplied | Type-kind metadata and safe type validation |
+| Table-valued parameter (TVP, `READONLY` table type) | Can be passed to `sp_executesql` only as typed `READONLY` input (no `OUTPUT`); model drops `READONLY`/table-type kind; must not guess | Reliable in source AST: `ProcedureParameter.Modifier = ReadOnly`, `DataType = UserDataTypeReference`; classification as table type still Partial | Partial/Unsupported (`IsOutput=false`, type text only, no `READONLY`/table-type flag) | `RequiresManualReview` initially | Preserve `Modifier`/READONLY/table-type metadata |
+| Cursor-typed procedure parameter (`cursor [VARYING] OUTPUT`) | Not a normal scalar binding; requires `ISVARYING`/`OUTPUT`/cursor-placeholder handling; model lacks `IsVarying` | Reliable node: `ProcedureParameter` with `DataType = SqlDataTypeReference` name `cursor`, `Modifier = Output`, `IsVarying` | Partial/Unsupported (cursor text, `IsOutput`, no `IsVarying`/cursor flag) | `RequiresManualReview` | Cursor parameter metadata |
+| Local scalar variables | Declared/used wholly inside body stay inside dynamic batch; do not bind as parameters; no hoisting | Reliable: `VariableReference` in all expressions; declarations `DeclareVariableElement`/`VariableReference` (verified through usage nodes) | Partial: declarations/usages only in analyzed clauses; no declaration offsets | Closure scan: every referenced variable must be bound param or declared in body; else `RequiresManualReview`/`Rejected`; otherwise `Ready` | Full usage inventory; declaration offsets |
+| Table variables | `DECLARE @t TABLE` cannot be a `sp_executesql` parameter; stays inside batch; schema not modeled | Reliable nodes: `DeclareTableVariableStatement`/`DeclareTableVariableBody`, `VariableTableReference` | Partial (declaration/target/source in modeled clauses; schema absent) | `ReadyWithWarnings` when wholly inside whole body | Table schema; full references |
+| Local cursor variables and cursor declarations | Cursor variables/declarations created/used inside body stay in the same batch; not scalar-bound; local cursor visibility preserved | Reliable nodes: `DeclareVariableElement` (DataType text `cursor`), `SetVariableStatement.Variable`, `DeclareCursorStatement`/`CursorDefinition`, `OpenCursorStatement`/`CursorId`, `FetchCursorStatement`, `CloseCursorStatement`, `DeallocateCursorStatement` | Partial (`LocalVariable` with DataType text `cursor`; no cursor-specific flag; cursor operations unmodeled) | `ReadyWithWarnings` when wholly inside whole body; cursor parameter/outer reference → `RequiresManualReview` | Cursor metadata/operations |
+| Reference-only/undeclared variables | No declaration/type; cannot emit binding/declaration; outer-batch variables are inaccessible inside dynamic SQL and batch variables are invisible outside | Reliable: unresolved `VariableReference`/`Parameter` name after declaration scan | Partial (`ReferenceOnly`, `IsDeclared == false`) | `RequiresManualReview` (no SQL) if referenced inside body and not declared there | Complete declarations |
+
+#### 8A.3.3 Temporary objects, control flow, security and SET context
+
+| Construct | Whole-body effect | AST detection | Model today | Gate / action | Model gap |
+| --- | --- | --- | --- | --- | --- |
+| Local temp table `#t` (`CREATE TABLE`, `SELECT ... INTO`, `DROP TABLE`, `TRUNCATE TABLE`, `INSERT`/`SELECT`/`UPDATE`/`DELETE` references) | Wholly inside body: visible to nested scopes, dropped at batch exit matching original module exit; nested dynamic-created temp tables remain invisible to outer body in both forms | Partial/Reliable: `CreateTableStatement` (`SchemaObjectName` identifier starts `#`), `SelectStatement.Into`, `DropTableStatement`, `TruncateTableStatement`, table references; name-based classification is Partial | Unsupported in main result (separate `Analysis/TemporaryTables` helper is not part of the generation contract) | `ReadyWithWarnings` when wholly inside whole body; partial-body/out-of-body use → `RequiresManualReview` | Main-model temp-table inventory |
+| Global temp table `##t` | Session-scoped; persists after batch like original procedure | Partial/Reliable: `CreateTableStatement` identifier starts `##` and table references | Unsupported | `ReadyWithWarnings` | Same |
+| `IF`/`WHILE`/`BEGIN...END`/`CONTINUE`/`BREAK`/`PRINT`/`WAITFOR` | Relative control flow preserved inside one batch | Reliable: `IfStatement`, `WhileStatement`, `ContinueStatement`, `BreakStatement`, `PrintStatement`, `WaitForStatement` (`WaitForOption`) | Unsupported | `Ready` (ordinary preserved statements) | Statement inventory |
+| `GOTO`/labels | Batch-scoped; preserved when both labels and jumps are inside whole body; no cross-boundary labels possible in complete body | Reliable: `GoToStatement` (`LabelName`), `LabelStatement` (`Value` includes trailing colon) | Unsupported | `ReadyWithWarnings` (whole-body invariant) | Statement inventory |
+| `TRY...CATCH`, `THROW`, `RAISERROR` | Wholly inside body: catch/control flow preserved; error identity functions separately gated; escaping-error/compile-error boundary residual limitation | Reliable: `TryCatchStatement`, `ThrowStatement` (`ErrorNumber`/`Message`/`State`, bare THROW nulls), `RaiseErrorStatement` | Unsupported | `ReadyWithWarnings`; `ERROR_PROCEDURE`/`ERROR_LINE` usages → `RequiresManualReview` | Statement inventory/error metadata |
+| `RETURN` | `RETURN <value>` is illegal inside `sp_executesql` (Msg 178); bare `RETURN` exits only the batch; module return code not propagated | Reliable: `ReturnStatement` | Unsupported | `RequiresManualReview` (existing decision #10; no automatic rewrite) | RETURN modeling/lowering future |
+| Transactions (`BEGIN`/`SAVE`/`COMMIT`/`ROLLBACK`, `@@TRANCOUNT`, `XACT_STATE()`) | Session transaction preserved inside body; error/rollback boundary residual limitation | Reliable: `BeginTransactionStatement`, `SaveTransactionStatement`, `CommitTransactionStatement`, `RollbackTransactionStatement` | Unsupported | `ReadyWithWarnings` | Statement inventory |
+| `EXECUTE AS`/`REVERT` in body; procedure header `WITH EXECUTE AS` | Body context switches interact with dynamic-batch scope/stack; header option preserved verbatim; dynamic-SQL permission/context behavior differs | Reliable: `ExecuteAsStatement` (`ExecuteContext.Kind`), `RevertStatement`; header `ExecuteAsProcedureOption`/`ExecuteAsClause` | Unsupported for body statements; header not modeled | Body `EXECUTE AS`/`REVERT` → `RequiresManualReview`; header preserved subject to permission gate | Security-context metadata |
+| `EXEC proc`/`INSERT EXEC`/nested `sp_executesql`/`EXEC(@sql)` | Preserved verbatim; adds a nesting level, loses ownership chaining for dynamic SQL, callee `@@NESTLEVEL` changes, and dynamic/EXEC string content is opaque | Reliable outer nodes: `ExecuteStatement` (`Options`) → `ExecuteSpecification` (`Variable`, `LinkedServer`, `ExecuteContext`, `ExecutableEntity`), `ExecutableProcedureReference`/`ProcedureReferenceName`/`ExecuteParameter`, `ExecutableStringList`; content inside string literal Partial/Unsupported | Unsupported | `ReadyWithWarnings` (opaque/nesting warning) plus permission precondition; nested dynamic text never rewritten/analyzed inside | Nested EXEC/dynamic inventory |
+| `USE` database context | Changes last only to end of `sp_executesql` statement, matching procedure exit for whole-body; cross-database permission gate still applies | Reliable: `UseStatement` | Unsupported | `ReadyWithWarnings` subject to permission precondition | Statement inventory |
+| Runtime `SET` options (`NOCOUNT`, `XACT_ABORT`, `ROWCOUNT`, `LANGUAGE`, `DATEFORMAT`, `TRANSACTION ISOLATION LEVEL`, `IDENTITY_INSERT`, `CONTEXT_INFO`, `STATISTICS`, `TEXTSIZE`, etc.) | Restored after dynamic batch just as after stored procedure exit; preserved within whole body; error/transaction boundary residual limitation | Reliable verified nodes: `PredicateSetStatement` (`Options` flags + `IsOn`), `SetRowCountStatement`, `SetCommandStatement`/`GeneralSetCommand`, `SetTransactionIsolationLevelStatement`, `SetIdentityInsertStatement`, `SetStatisticsStatement`, `SetTextSizeStatement` | Unsupported | `ReadyWithWarnings` | Statement inventory |
+| `SET QUOTED_IDENTIFIER`/`SET ANSI_NULLS` inside body | Static procedure body ignores/uses creation-time setting, while nested dynamic batch parses/applies `SET QUOTED_IDENTIFIER`/`ANSI_NULLS` from that point; semantic difference | Reliable: `PredicateSetStatement` flags `QuotedIdentifier`, `AnsiNulls` | Unsupported | `RequiresManualReview` | Module SET-option metadata |
+| Batch-control/parse SET options (`PARSEONLY`, `NOEXEC`, `FMTONLY`, `SHOWPLAN_XML`, related special options) | Batch compilation/parse-control effects differ or are restricted to batch-only usage | Reliable: `PredicateSetStatement` flags (`ParseOnly`, `NoExec`, `FmtOnly`, `ShowPlanXml`) | Unsupported | `RequiresManualReview` | Statement inventory |
+| Creation-time module settings (`ANSI_NULLS`, `QUOTED_IDENTIFIER`) | Captured when procedure is created; dynamic batch inside a procedure parses with the procedure's setting, but generated script deployment/catalog metadata is not represented in script/model | Unsupported from script/model alone (requires catalog metadata) | Unsupported | Missing/mismatched metadata → `RequiresManualReview`; both ON with deterministic deployment preamble/validation → pass | Request metadata addition (Section 4) |
+| Ownership chaining / caller permissions | Dynamic-SQL batch has no owner, so chaining does not apply; permissions checked against current execution context; statically unknowable | Unsupported (depends on database principals, object owners, signing/certificates, callers) | Unsupported | `RequiresManualReview` unless caller/deployment explicitly verifies caller permissions (`CallerPermissionsVerified`); not a warning | Request/deployment precondition, not analyzer |
+| Non-temp DDL/administrative statements (non-temp `CREATE`/`ALTER`/`DROP`/`TRUNCATE`, `DBCC`, backup/restore, `CHECKPOINT`, `RECONFIGURE`, `KILL`, `BULK INSERT`, etc.) | Compilation, transaction, permission and scope effects not modeled; outside conservative initial boundary | Partial/Reliable for verified nodes (`CreateTableStatement` non-`#`, `DropTableStatement`, `TruncateTableStatement`, `DbccStatement`, `BackupDatabaseStatement`, `CheckpointStatement`, `ReconfigureStatement`, `KillStatement`, `BulkInsertStatement`); other DDL Partial | Unsupported | `RequiresManualReview` initially | Statement/DDL inventory |
+| Dynamic SQL string content/construction (including nested `EXEC` string) | Opaque; preserved verbatim; outer variable references in construction/bindings are visible to AST scan, inner text is not; `@@NESTLEVEL`/error/permission effects inside nested dynamic cannot be scanned | Partial for outer `VariableReference`s in string expressions/bindings; Unsupported for content inside string literal | Unsupported (documented opaque) | `ReadyWithWarnings` (opacity warning) plus permission precondition; never rewrite inside; closure requires binding outer params used in construction/bindings | None planned; static limits |
+| Schema/compile-time behavior, caller-visible exit state and metadata/performance | Early compile errors, object resolution, caller `@@ERROR`/`RETURN`/metadata (`sys.sql_expression_dependencies` does not track dynamic SQL), line numbers, plan cache/parameter sniffing cannot be proven preserved | Unsupported | Unsupported | Residual limitations (8A.6); not statically gateable per statement | Documented limitation |
+| Existing modeled constructs (`MERGE`, `OUTPUT`, INSERT target/columns, function-call SET, table-variable DML, comma joins, dynamic SQL strings, `RETURN`, unresolved variables) | Existing Section 8/11 behavior remains in force; Section 8A gates are additive | Per Section 8/11 | Per Section 8/11 | Existing gates unchanged | Existing contract gaps |
+
+### 8A.4 Detection capabilities and required generator-side scan
+
+- **Source reparse and wrapper validation:** parse `OriginalScript` once with
+  `TSql160Parser(initialQuotedIdentifiers: true)` (fixed parser baseline).
+  Accept a single procedure wrapper of type `CreateProcedureStatement`,
+  `CreateOrAlterProcedureStatement`, or `AlterProcedureStatement` (all three
+  verified; `CREATE OR ALTER` and `ALTER` are distinct node types). Validate
+  that the supplied body span is the **complete** `StatementList` of the
+  wrapper (statement offsets/lengths) with no unparsed/missing statements and
+  no executable statements outside the dynamic body; partial-body requests are
+  `RequiresManualReview`/`Rejected` for initial Mode A.
+- **Full AST walk (not clause-only):** walk every node in the parsed wrapper
+  and body using the verified node types in 8A.3; detect all
+  `GlobalVariableExpression`/scope functions, control-flow/error/transaction/
+  cursor/SET/temp/security/DDL constructs, procedure options, and parameter
+  modifiers. This is required because current model collection only covers
+  analyzed query/DML clauses and `AnalyzeQuery` returns early when a query has
+  no `FROM` clause.
+- **Full variable/parameter closure:** collect every declared procedure
+  parameter (from the wrapper AST and model, cross-checked) and every local
+  variable/table-variable/cursor declaration in the body; collect every
+  `VariableReference` occurrence anywhere in the body (including
+  `SetVariableStatement.Variable`, `IF`/`WHILE` conditions, `INSERT ... VALUES`,
+  `EXEC` arguments, `PRINT`, `RAISERROR`/`THROW`, `WAITFOR`, `RETURN`,
+  `FETCH ... INTO`, cursor operations, and nested dynamic-SQL
+  construction/bindings). Every referenced scalar name must be either a
+  planned/bound procedure parameter or declared inside the dynamic batch;
+  unresolved/reference-only names, conflicts, and duplicate declarations fail
+  closed. Generated wrapper variable names (`@__GDS_...`) are checked against
+  all names found by the scan, not only model names.
+- **Parameter metadata cross-check:** inspect `ProcedureParameter.DataType`,
+  `Modifier`, `IsVarying`, and `Nullable`/`Value` from the wrapper AST and
+  compare with model metadata. Built-in scalar type declarations are emitted
+  and re-parsed as a declaration snippet before use; `READONLY`/user-defined
+  type/cursor classification gaps fail closed per 8A.3.2/8A.5.
+- **Inner SQL revalidation:** after assembly, extract and reparse the dynamic
+  SQL literal (Section 9) and verify the same closure/whole-body preservation
+  invariants. Mode A preserves body text byte-for-byte, so the inner parse is
+  an invariant check; any mismatch is `Failed`/no SQL.
+- **What the scan does not do:** it does not execute SQL, inspect database
+  metadata/permissions, resolve schema/object existence, parse or rewrite
+  dynamic SQL string contents, or derive join/predicate/schema semantics. It
+  only identifies source constructs and validates safety/closure invariants;
+  metadata gaps remain documented gaps for future analyzer/model work.
+
+### 8A.5 Conservative eligibility rules and decision table
+
+**Evaluation order (fail closed):** `Rejected` (invalid input/model/source/
+options, malformed metadata, body-span mismatch/parse errors) → any
+`RequiresManualReview` hard gate → `ReadyWithWarnings` (all gates pass, with
+scope-sensitive preserved construct or existing preserved partial/opaque
+warning) → `Ready` (all gates pass, no warnings). A single hard-gate
+`RequiresManualReview` or `Rejected` produces no `GeneratedSql` and cannot be
+overridden by options.
+
+**Hard gates (initial Mode A; `RequiresManualReview`, no SQL, unless
+`Rejected`):**
+
+1. Incomplete/ambiguous body span, partial-body request, or explicit statement
+   outside the body that would observe/mutate the body scope.
+2. Any `RETURN` statement in the body (existing decision #10; no automatic
+   rewrite; `RETURN <value>` additionally cannot execute in `sp_executesql`).
+3. `@@PROCID`, `@@NESTLEVEL`, `ERROR_PROCEDURE()`, or `ERROR_LINE()` present
+   anywhere in the body (including nested expressions).
+4. `@@ROWCOUNT` or `@@ERROR` whose value can be observed at body entry before
+   a preceding body statement executes (conservatively: in the first
+   top-level statement/entry-reaching control-flow condition).
+5. `SET QUOTED_IDENTIFIER` or `SET ANSI_NULLS` inside the body; batch-control
+   SET options (`PARSEONLY`, `NOEXEC`, `FMTONLY`, `SHOWPLAN_XML`, and related
+   parse/compile-control flags).
+6. `EXECUTE AS`/`REVERT` statements inside the body; any procedure parameter
+   that is a table-valued parameter, cursor type, or non-system user-defined
+   type not proven scalar; any unresolved/reference-only variable needed in
+   the body; any cursor/table variable parameter attempt.
+7. Non-temp DDL/administrative statements (table 8A.3.3), `MERGE`, unresolved
+   SET-clause targets, `Unsupported`/`Unknown` model elements, and any
+   unlisted/unknown construct (fail closed by default).
+8. Missing or mismatched creation-time `ANSI_NULLS`/`QUOTED_IDENTIFIER`
+   metadata (initial requirement: caller-supplied metadata with both ON and a
+   deterministic validated way for the generated script to establish those
+   settings when deployed; exact preamble/script mechanism approval-required).
+   `QuotedIdentifierOn = false` or `AnsiNullsOn = false` is out of initial
+   scope (fixed parser assumes quoted identifiers ON; `ANSI_NULLS OFF` is
+   deprecated and comparison semantics differ).
+9. `CallerPermissionsVerified` is `false`/absent when the body references
+   schema objects or executes procedures (permission/ownership-chaining
+   precondition not acknowledged). This is a verified deployment precondition,
+   not an analyzer finding; when explicitly acknowledged it passes with a
+   recorded warning/diagnostic rather than being silently ignored.
+10. Existing partial/opaque gates from Section 8 that require manual review
+    remain in force.
+
+**Warnings (`ReadyWithWarnings`, executable SQL emitted only if all hard gates
+pass):** scope-sensitive constructs preserved by the whole-body invariant
+(8A.3: `SCOPE_IDENTITY`, `@@IDENTITY`, statement-adjacent `@@ROWCOUNT`/
+`@@ERROR`, `ERROR_MESSAGE`/`NUMBER`/`SEVERITY`/`STATE`, transaction state,
+`@@FETCH_STATUS`/cursor variables wholly inside body, temp/table variables,
+`GOTO`/labels, `TRY...CATCH`/`THROW`/`RAISERROR`, `WAITFOR`/ordinary control
+flow warnings where applicable, nested `EXEC`/dynamic opacity, `USE`,
+preserved runtime SET options, session/context functions), plus existing
+preserved partial/ambiguous analysis warnings. Each warning carries a stable
+diagnostic code and construct name and states that it is valid only under the
+whole-body invariant. Warning diagnostics do **not** represent accepted
+semantic changes; any known semantic change is in the hard-gate list above.
+
+**Decision table (examples assume valid request/model/parse and Section 8A
+whole-body span; all "with metadata/permissions verified" means
+`ANSI_NULLS=ON`, `QUOTED_IDENTIFIER=ON`, and
+`CallerPermissionsVerified=true`):**
+
+| Example procedure body (abridged) | Outcome | Reason |
+| --- | --- | --- |
+| `@id int`; `UPDATE dbo.T SET c = @id WHERE id = @id; SELECT * FROM dbo.T WHERE id = @id;` with metadata/permissions verified | `Ready` | Ordinary analyzed SQL preserved verbatim; scalar param closure passes |
+| Same as above, but caller did not verify permissions | `RequiresManualReview` | Ownership chaining lost for dynamic SQL; caller permission precondition unverified |
+| Same as above, but `AnsiNullsOn`/`QuotedIdentifierOn` metadata unknown | `RequiresManualReview` | Creation-time module SET settings cannot be established |
+| `CREATE TABLE #t (...); INSERT #t ...; SELECT ... FROM #t; DROP TABLE #t;` | `ReadyWithWarnings` | Temp table wholly inside batch; lifetime aligns with procedure exit |
+| `INSERT dbo.T ...; SELECT SCOPE_IDENTITY();` | `ReadyWithWarnings` | Same dynamic-batch scope preserves identity read |
+| `DECLARE @x int = @@ROWCOUNT; ...` (first statement reads entry rowcount) | `RequiresManualReview` | Wrapper statements before batch change entry `@@ROWCOUNT` |
+| `UPDATE dbo.T ...; SET @n = @@ROWCOUNT;` | `ReadyWithWarnings` | Statement-adjacent rowcount sequence preserved inside batch |
+| `IF @@ERROR <> 0 ...` as first body statement | `RequiresManualReview` | Entry error state differs after wrapper |
+| `BEGIN TRY ... END TRY BEGIN CATCH SELECT ERROR_MESSAGE(), ERROR_NUMBER(); END CATCH` | `ReadyWithWarnings` | Same-batch CATCH preserves error message/number/severity/state |
+| Same CATCH using `ERROR_PROCEDURE()` or `ERROR_LINE()` | `RequiresManualReview` | Module name/line number relative to procedure changes in dynamic batch |
+| `SELECT OBJECT_NAME(@@PROCID);` or `SELECT @@NESTLEVEL;` | `RequiresManualReview` | Module identity/nesting level changes |
+| `IF @x = 0 RETURN 5;` or bare `RETURN;` | `RequiresManualReview` | Existing RETURN policy; value form is illegal in dynamic SQL and return code not propagated |
+| `@t dbo.MyTableType READONLY` parameter; `@c cursor OUTPUT` parameter | `RequiresManualReview` | Model lacks READONLY/table-type/`VARYING` metadata; cannot guess binding |
+| `DECLARE @c CURSOR; ... OPEN/FETCH/CLOSE/DEALLOCATE ...` wholly inside body | `ReadyWithWarnings` | Local cursor sequence stays in same batch; not a scalar parameter |
+| `EXECUTE AS USER = 'guest'; ...; REVERT;` inside body | `RequiresManualReview` | Security-context stack/scope across batch boundary |
+| `SET NOCOUNT ON; UPDATE ...;` with metadata/permissions verified | `ReadyWithWarnings` | Runtime SET option restored at batch exit matching procedure exit |
+| `SET QUOTED_IDENTIFIER OFF; SELECT "x";` inside body | `RequiresManualReview` | Parse-time setting behaves differently in nested dynamic batch vs static procedure |
+| `EXEC dbo.Q @p;` with metadata/permissions verified | `ReadyWithWarnings` | Nested call preserved verbatim; permission/nesting caveat recorded |
+| `SET @sql = N'SELECT @p'; EXEC sp_executesql @sql, N'@p int', @p = @p;` with metadata/permissions verified | `ReadyWithWarnings` | Nested dynamic SQL opaque, outer `@p` closure found by AST scan |
+| `MERGE dbo.T ...` | `RequiresManualReview` | Existing unmodeled MERGE gate |
+| Invalid SQL / body span mismatch / malformed parameter metadata | `Rejected` | Input/source/model/contract validity failure |
+
+### 8A.6 Initial boundaries, unsupported constructs and residual limitations
+
+- **Initial Mode A boundaries:** complete stored procedure scripts only; single
+  procedure wrapper; whole-body preservation; no partial-body/fragment
+  preservation mode; no RETURN lowering or rewrite; no TVP/cursor/user-defined
+  type parameter support until model/metadata exists; no setting inference from
+  script; no automatic permission/ownership-chaining verification; no schema or
+  database metadata inspection; no dynamic-SQL string analysis/rewriting; no
+  claim of plan/performance preservation.
+- **Unsupported/unknown constructs:** all items in 8A.3 marked
+  `RequiresManualReview` or `Unsupported` gate are unsupported initially; any
+  construct not in the verified inventory is also `RequiresManualReview`
+  (fail-closed default, not warning). Existing Section 11 unsupported
+  constructs/limitations remain in force.
+- **Residual limitations not statically provable:** object/schema resolution and
+  compile-time errors; schema binding/computed columns/filtered indexes and
+  other database-option-dependent behavior; collation/case sensitivity;
+  permission/catalog/signing configuration beyond the explicit acknowledgement;
+  caller-visible `@@ERROR`/`@@ROWCOUNT`/return-code state after the procedure
+  returns; error metadata/line numbers/procedure names observed by callers or
+  extended events; `sys.sql_expression_dependencies` not tracking dynamic SQL;
+  data-dependent behavior, triggers/functions invoked at runtime, cross-
+  database/linked-server behavior; plan caching/parameter sniffing and
+  performance; abort-path OUTPUT parameter state; SQL Server version-specific
+  behavior. These are documented risks, not proven preserved.
+- **Future model/analyzer work (separate task, not this review):** full
+  variable-reference/declaration inventory (all statement kinds), parameter
+  `READONLY`/table-type/`IsVarying`/declaration offsets, statement/control-flow/
+  transaction/cursor/SET/temp-table inventory (or integration of temporary-table
+  analysis), and explicit procedure module SET metadata. Until then the
+  generator's fail-closed AST scan owns eligibility/closure and blocks
+  unsupported metadata.
+
+### 8A.7 Parameter/variable transfer assumptions validated
+
+| # | Assumption | Verdict | Consequence for generator |
+| --- | --- | --- | --- |
+| 1 | Procedure parameters can be transferred by declaring/binding them in `sp_executesql` with preserved name/type/OUTPUT | **Conditionally valid** for built-in scalar types and `sysname`; unknown/user-defined types cannot be safely classified from text; declared snippet must be re-parsed | Bind scalar params exactly; block unproven types |
+| 2 | Procedure `OUTPUT` parameter changes propagate back to the caller | **Valid for normal completion** via `@p = @p OUTPUT`; TVP cannot be OUTPUT; abort-path output state is a residual limitation | Preserve `OUTPUT` in definition and binding; never mark TVP OUTPUT |
+| 3 | Analysis Model parameter usages are complete enough for closure | **Invalid/incomplete:** model collects usages only in analyzed query/DML clauses; misses SET, IF/WHILE, INSERT VALUES, EXEC args, PRINT, RAISERROR/THROW, WAITFOR, RETURN, FETCH, cursor ops, nested dynamic construction/bindings, `SELECT @p` without FROM | Full-body AST variable scan is mandatory; model alone cannot prove closure |
+| 4 | Local variables/table variables declared inside body remain in scope inside the dynamic batch without binding | **Valid** when the complete body is preserved and declarations/usages are wholly inside it; partial-body extraction breaks scope | Whole-body invariant; closure scan enforces declarations; never hoist/bind locals |
+| 5 | Table-valued/table-variable transfer works like scalar parameters | **Invalid as stated:** table variables cannot be passed to `sp_executesql`; TVPs can be passed only as typed `READONLY` input with a user-defined table type, and model loses READONLY/table-type metadata | Keep table variables in batch; block TVP/user-type parameters until metadata support |
+| 6 | Cursor variables/parameters can be kept or transferred safely like scalars | **Partially true/invalid for parameters:** local cursor variables/declarations kept inside batch are preserved; procedure cursor parameters need `VARYING`/OUTPUT/cursor-placeholder handling absent from model | Allow local cursors with warning; block cursor-typed params |
+| 7 | Outer-batch variables can be referenced inside dynamic SQL, or inner variables are visible outside | **Invalid:** `sp_executesql` cannot reference variables declared in the calling batch, and local variables/cursors in the batch are not visible outside; database context changes end at statement end | Only bind parameters; unresolved references fail closed; suffix/client cannot observe batch locals |
+| 8 | Nested dynamic SQL/EXEC can remain verbatim and opaque without affecting safety | **Valid for preservation and closure only:** nested text/bindings stay verbatim; outer params used in construction/bindings must bind; inner content cannot be scanned, adds nesting/permission effects, and cannot be rewritten | Preserve verbatim with opacity warning + permission precondition; never analyze/rewrite inside strings |
+
+### 8A.8 Sources consulted for scope semantics
+
+- Microsoft Learn: `sp_executesql (Transact-SQL)`; `SET Statements
+  (Transact-SQL)`; `SET QUOTED_IDENTIFIER (Transact-SQL)`; `SET ANSI_NULLS
+  (Transact-SQL)`; `CREATE PROCEDURE (Transact-SQL)`; `CREATE TABLE
+  (Transact-SQL)`; `@@NESTLEVEL`; `@@ROWCOUNT`; `@@ERROR`; `ERROR_PROCEDURE`;
+  `ERROR_LINE`; `SCOPE_IDENTITY`; `THROW`; `EXECUTE AS`; `RETURN`.
+- Erland Sommarskog, "The Curse and Blessings of Dynamic SQL"
+  (`https://sommarskog.se/dynamic_sql.html`) — dynamic-SQL variable scope,
+  temp-table lifetime, ownership chaining/permissions, `RETURN` behavior.
+- ScriptDom AST verification: external temporary harness using installed
+  `Microsoft.SqlServer.TransactSql.ScriptDom` `180.154.0`,
+  `TSql160Parser(initialQuotedIdentifiers: true)`, parsing representative
+  snippets and reflecting node types/properties; no database/SQL execution.
+  (Harness was outside the repository and was removed after the review.)
 
 ## 9. SQL Assembly and Validation
 
@@ -567,7 +1005,7 @@ upgraded to success.
 - The structure plan is immutable and ordered; assembly uses `StringBuilder`
   with precomputed validated slices and a deterministic layout (stable line
   endings within generated text; preserved spans retain original bytes).
-- **Mode A layout (conceptual):**
+- **Mode A layout (implemented):**
   1. Original header slice `OriginalScript[0..BodyStartOffset)`.
   2. Generated dynamic-SQL variables (`DECLARE @__GDS_Sql NVARCHAR(MAX);`).
   3. Assignment of the preserved original body as one or more escaped
@@ -606,25 +1044,35 @@ Required checks beyond parse success:
    (Mode A: the constant literal content; Mode B: each emitted variant) and
    parse it with `TSql160Parser`; verify zero parse errors and no validation
    failure. Verify every referenced variable/parameter is either bound as a
-   declared parameter or declared inside that dynamic batch; flag any closure
-   violation.
+   declared parameter or declared inside that dynamic batch **using the
+   full-body AST scan from Section 8A** (model usages alone are incomplete);
+   flag any closure violation. Re-run the Section 8A scope-sensitivity gate on
+   the reparsed inner SQL so no gated construct can slip through assembly.
 4. **Escape and injection check:** confirm literal escaping generated exactly
    the planned SQL text (no stray quotes/terminators), no parameter values
    appear in generated literals, and no user input was interpolated into
    wrapper text.
 5. **Plan conformance:** every planned edit is present exactly once; only
    planned spans differ; no overlap; generated variable names do not collide
-   with source/parameter names.
-6. **Diagnostics:** validation failures become error diagnostics; any
+   with source/parameter names discovered by the full AST scan.
+6. **Procedure/header invariants:** the procedure wrapper type/name/schema and
+   parameter list match the request; whole-body preservation is complete
+   (no missing/extra statements); module SET-option metadata and permission
+   verification preconditions from Section 8A were satisfied; header/suffix
+   preservation and deployment settings are consistent.
+7. **Diagnostics:** validation failures become error diagnostics; any
    successful result carries no unresolved errors and retains warnings.
 
 Parsing alone is **not** proof of semantic equivalence: it verifies syntax
 and structural invariants only. Semantic preservation rests on
-preserve-by-construction, conservative eligibility, explicit authorization of
-any transformation, parameter-closure checks, and contract tests (future) —
-never on executing SQL. Schema compatibility, collation/case-sensitivity,
-query-plan/performance changes, and data-dependent behavior remain outside
-static validation and are documented risks.
+preserve-by-construction, conservative eligibility (including the Section 8A
+scope-sensitivity and whole-body gates), explicit authorization of any
+transformation, parameter-closure checks, and contract tests (future) — never
+on executing SQL. Schema compatibility, collation/case-sensitivity,
+query-plan/performance changes, data-dependent behavior, permissions/ownership
+chaining, creation-time module SET settings, compile-time error behavior, and
+caller-visible exit state remain outside static validation and are documented
+risks (Sections 8A.6 and 11).
 
 ## 10. Output and Diagnostics Contract
 
@@ -713,7 +1161,11 @@ public sealed class DynamicSqlGenerationDiagnostic
   pipeline exceptions are converted to `Failed` with an error diagnostic (no
   SQL); catastrophic runtime exceptions may propagate. No partial result.
 - Diagnostics are stable-code, user-readable, and deterministic for identical
-  inputs.
+  inputs. Scope-sensitivity diagnostics (Section 8A) identify the construct
+  via `ConstructName` with a stable `DSG...` code; `RequiresManualReview`
+  diagnostics explain which scope/permission/SET-option gate failed; warnings
+  describe constructs preserved only by the whole-body invariant and never
+  imply a known semantic change was accepted.
 
 ## 11. Unsupported SQL Constructs and Limitations
 
@@ -738,12 +1190,25 @@ generator must respect — not assume away:
 | Reference-only parameters/variables | `RequiresManualReview` if needed for binding | No type declaration available |
 | `TSql160Parser`/ScriptDom version coverage | Only syntax accepted by `TSql160Parser`; parse errors reject/review; never assume newer syntax | Parser baseline fixed by project |
 | Fragment `Text` vs source spans | Use source spans for preserved text; validate generated text where needed; do not assume equality | Text generated/trimmed; offsets refer to original script |
-| Semantic equivalence beyond syntax | Not guaranteed by parse validation; authorization/review required for any rewrite | Static tools cannot prove full semantic equivalence |
+| Semantic equivalence beyond syntax | Not guaranteed by parse validation; authorization/review required for any rewrite; Section 8A scope gates required | Static tools cannot prove full semantic equivalence |
+| Module identity/nesting/error location (`@@PROCID`, `@@NESTLEVEL`, `ERROR_PROCEDURE`, `ERROR_LINE`) | `RequiresManualReview` (no SQL) | Dynamic batch is not the named module; values/line numbers change |
+| Entry `@@ROWCOUNT`/`@@ERROR` | `RequiresManualReview` if observable before a prior body statement; otherwise preserved with warning | Wrapper executes before dynamic batch; statement-adjacent sequence preserved |
+| `RETURN <value>` / bare `RETURN` | `RequiresManualReview` (no SQL) | Value form illegal in `sp_executesql`; bare form exits batch only; module return code not propagated |
+| Creation-time `ANSI_NULLS`/`QUOTED_IDENTIFIER` unavailable/mismatched; `SET ANSI_NULLS`/`SET QUOTED_IDENTIFIER` in body | `RequiresManualReview` (no SQL) | Captured at procedure creation; nested dynamic parse/execute behavior differs |
+| Ownership chaining / caller permissions not verified | `RequiresManualReview` (no SQL); passes only with explicit caller/deployment verification | Dynamic SQL has no owner; ownership chaining does not apply |
+| Table-valued/cursor/user-defined-type parameters | `RequiresManualReview` initially | Model lacks READONLY/table-type/`VARYING`/type-kind metadata |
+| `EXECUTE AS`/`REVERT` in body; non-temp DDL/admin statements | `RequiresManualReview` initially | Security-context scope/stack and administrative/compile/permission effects not modeled |
+| Temp tables/table variables/local cursors/transactions/SET options/control flow | Preserved by whole-body invariant → `ReadyWithWarnings` where applicable; partial-body use is out of scope | Scope/drop/restore boundaries align with procedure boundary only for complete body |
+| Nested `EXEC`/dynamic SQL (`EXEC(@sql)`, `EXEC sp_executesql`) | Preserve verbatim; opacity warning + permission precondition; never rewrite inside | Nested dynamic text opaque; nesting/permission effects differ |
+| Schema/compile-time resolution, caller-visible exit state, metadata/dependencies, plan caching | Documented residual limitations; not statically gateable | Dynamic batch compiled separately; catalog dependencies/permissions not modeled |
 
 Future construct support must start in the Analysis Model/analyzer (with
 analyzer review/tests outside this task) and then be granted an explicit
 eligibility rule; the generator must not infer missing semantics from raw
-AST during generation.
+AST during generation. The Section 8A full-source AST scan is a fail-closed
+eligibility/closure verification layer, not semantic re-analysis: it may only
+narrow eligibility and validate variable closure; it never derives join,
+predicate, schema, or type semantics and never fills Analysis Model metadata.
 
 ## 12. C# Code Generator Compatibility
 
@@ -776,6 +1241,11 @@ other, and the Analysis Model/Analyzer depend on neither.
 - **No regeneration/re-analysis coupling:** the C# generator must not invoke
   the Dynamic SQL Generator or vice versa; the Analyzer must not know either
   exists.
+- **Generator-side reparse is not semantic analysis:** the source
+  correspondence, scope-sensitivity gating, closure, and output validation
+  parses in Sections 4, 8A, and 9 are fail-closed eligibility/verification
+  checks only; they never populate Analysis Model metadata or derive
+  join/predicate/schema semantics.
 - Adding `DynamicSql/*` types must not modify or become referenced by
   `Models/Join`, `Models/Results/Join`, `Analysis/Join`, or
   `Pipelines/SqlJoinAnalysisPipeline`.
@@ -827,8 +1297,10 @@ folder is created in the initial implementation.
 
 ## 14. Proposed Project Folder Structure
 
-**Proposed only — no files are created by this task.** Reuses existing
-folder conventions (`Generation/`, `Models/`, `Models/Results/`):
+**Implemented in Phase 1 (2026-12-20).** The actual structure matches the
+planned conventions (`Generation/`, `Models/`, `Models/Results/`) with the
+following files. Only `DynamicSqlGenerationPipeline` and the public contracts
+are public; all other generator components are internal.
 
 ```text
 GenerateDynamicSql/
@@ -838,47 +1310,58 @@ GenerateDynamicSql/
       DynamicSqlInputValidator.cs             # internal
       DynamicSqlAnalysisValidator.cs          # internal (model integrity + source correspondence)
       DynamicSqlEligibilityEvaluator.cs       # internal
-      DynamicSqlStructurePlanner.cs           # internal
-      DynamicSqlFragmentSelector.cs           # internal
+      DynamicSqlScopeSensitivityScanner.cs    # internal full-source AST scope/closure scan (Section 8A)
+      DynamicSqlStructurePlanner.cs           # internal (includes internal DynamicSqlFragmentSelector)
       DynamicSqlParameterPlanner.cs           # internal
       DynamicSqlAssembler.cs                  # internal
       DynamicSqlOutputValidator.cs            # internal
       DynamicSqlDiagnosticsBuilder.cs         # internal
       DynamicSqlSourceCorrespondence.cs       # internal ScriptDom validation wrapper (source reparse/anchors)
-      (optional later: Planning/ internal plan records, DynamicSqlSyntaxServices.cs)
   Models/
-    DynamicSql/                               # new public contracts: GenerateDynamicSql.Models.DynamicSql
+    DynamicSql/                               # public contracts: GenerateDynamicSql.Models.DynamicSql
       DynamicSqlGenerationRequest.cs
       DynamicSqlStoredProcedureInfo.cs
       DynamicSqlGenerationOptions.cs
       DynamicSqlGenerationMode.cs
       DynamicSqlGenerationEligibility.cs
       DynamicSqlGenerationDiagnostic.cs
+      DynamicSqlDiagnosticCodes.cs
+      DynamicSqlDiagnosticKind.cs
+      DynamicSqlDiagnosticSeverity.cs
       DynamicSqlGeneratedParameterInfo.cs
       DynamicSqlSourceMapping.cs
+      DynamicSqlSourceMappingKind.cs
     Results/
       DynamicSql/
         DynamicSqlGenerationResult.cs
         DynamicSqlGenerationStatus.cs
 ```
 
-- Existing `Generation/*.cs`, `Models/*.cs`, `Models/Join/`,
-  `Models/Results/Join/`, `Analysis/Join/`, `Builders/`, `Pipelines/` remain
-  unchanged. No shared `Common`/`GenerationFramework` folder is introduced.
-- `Models/DynamicSql/` holds request/options/diagnostic/result-support types;
+- Existing legacy files (`Generation/StoredProcedureDynamicSqlGenerator.cs`,
+  `Generation/DynamicSqlGenerator.cs`, `Models/DynamicSqlResult.cs`, etc.) and
+  `Models/Join/`, `Models/Results/Join/`, `Analysis/Join/`, `Builders/`,
+  `Pipelines/` remain unchanged. No shared `Common`/`GenerationFramework`
+  folder is introduced.
+- `Models/DynamicSql/` holds request/options/diagnostic/support types;
   `Models/Results/DynamicSql/` holds the result type/status, matching the
   existing Join layout (`Models/Join` + `Models/Results/Join`).
 - `DynamicSqlSourceCorrespondence` is internal and isolates all
   `TSql160Parser` use for source/output validation (plus inner-SQL parse) so
   parser configuration is centralized.
-- **Approval-required:** exact type/namespace/file names above (particularly
-  `DynamicSqlGenerationPipeline` vs. another entry-point name and whether
-  public models live under `Models/DynamicSql/`).
+- The file/type/namespace names above were implemented as listed; the
+  naming-approval items in Sections 14/16 are resolved for Phase 1.
 
 ## 15. Implementation Phases and Dependencies
 
-Future implementation order (each phase should add contract/verification
-without touching higher layers):
+Implementation order (each phase adds contract/verification without touching
+higher layers):
+
+**Phase 1 status (2026-12-20): phases 1–6 implemented** in
+`Generation/DynamicSql/` and `Models/DynamicSql/`/`Models/Results/DynamicSql/`.
+Phase 7 hardening/contract tests remains pending (representative behavior was
+verified only through an external temporary in-memory harness; no repository
+test project/runner or database/SQL execution was used). Phases 8–10 are
+deferred/approval-required. The original phase plan follows:
 
 1. **Public contracts (no behavior).** Add request, procedure metadata,
    options, enums, result, parameter info, diagnostic, mapping models in
@@ -888,14 +1371,20 @@ without touching higher layers):
    `DynamicSqlAnalysisValidator`, source correspondence parse wrapper.
    Depends on phase 1; can be tested with captured analysis results without
    the Analyzer.
-3. **Eligibility assessment.** `DynamicSqlEligibilityEvaluator` + diagnostic
-   builder, including Mode A construct matrix (Section 8) and RETURN / MERGE /
-   parameter-metadata rules. Depends on phases 1–2.
-4. **Structure planning + Mode A preservation plan.** Scope/statement tree,
-   body span, ordered preserve plan, no text edits. Depends on 2–3.
-5. **Parameter declaration/binding planning.** Closure rules, type
-   validation, duplicate/collision checks, OUTPUT handling, deterministic
-   ordering; reject/manual-review on missing metadata. Depends on 1–4.
+3. **Eligibility assessment.** `DynamicSqlEligibilityEvaluator`,
+   `DynamicSqlScopeSensitivityScanner` (full-source AST scope-sensitivity and
+   parameter/variable closure scan, Section 8A), and diagnostic builder,
+   including Mode A construct matrix (Section 8) plus scope gates, RETURN /
+   MERGE / parameter-metadata / module SET-option / permission-precondition
+   rules. Depends on phases 1–2.
+4. **Structure planning + Mode A preservation plan.** Whole-body source
+   correspondence (single procedure wrapper, complete `StatementList`,
+   header/suffix), ordered preserve plan, no text edits. Depends on 2–3.
+5. **Parameter declaration/binding planning.** Closure rules using the
+   Section 8A full-body scan (not model usages alone), type validation,
+   duplicate/collision checks, OUTPUT handling, TVP/cursor/user-type gates,
+   deterministic ordering; reject/manual-review on missing metadata. Depends
+   on 1–4.
 6. **Assembly + output validation (Mode A).** Wrapper emission, escaping/
    chunking, generated script reparse, inner dynamic SQL reparse, preserved
    span equality, diagnostics; `DynamicSqlGenerationPipeline` composes
@@ -929,14 +1418,20 @@ No phase modifies `Analysis/`, `Models/Join/`, `Models/Results/Join/`,
 | 1 | Dedicated immutable `DynamicSqlGenerationRequest` is the primary input (contains analysis result + original script + minimal procedure metadata + options); not `TSqlFragment`, `SqlParseResult`, or report models. | Safe decision |
 | 2 | Original SQL text is canonical; hybrid preservation-first reconstruction (Approach C); preserve byte-for-byte, edit only planned validated spans; fresh wrapper template only. | Safe decision |
 | 3 | Nine responsibilities are internal logical stages with small stateless components; only pipeline entry point and models are public. | Safe decision |
-| 4 | Mode A (`PreserveSemantics`) is the initial release mode; Mode B deferred to a later approved phase with explicit per-fragment authorization and independent Boolean proof; Mode C (optimization/JOIN removal) deferred/not exposed. | Safe / confirm scope |
+| 4 | Mode A (`PreserveSemantics`) is the initial release mode; Mode B deferred to a later approved phase with explicit per-fragment authorization and independent Boolean proof; Mode C (optimization/JOIN removal) deferred/not exposed. Whole-body preservation only (Section 8A). | Safe / confirm scope |
 | 5 | Fail-closed eligibility with generator-specific `Ready`/`ReadyWithWarnings`/`RequiresManualReview`/`Rejected` and result statuses; options cannot override hard gates; no SQL emitted on non-success. | Safe decision |
-| 6 | Parameters sourced solely from `Analysis.Parameters`; keep names/OUTPUT/types; generated names use reserved prefix with collision checks; parameter closure validated per emitted SQL; all runtime values bound, never concatenated. | Safe decision |
+| 6 | Parameter metadata sourced from `Analysis.Parameters`, cross-checked against the Section 8A wrapper AST scan/module metadata; keep names/OUTPUT/types; generated names use reserved prefix with collision checks against all source names; parameter closure validated per emitted SQL by the full-body AST scan and all runtime values bound, never concatenated. | Safe decision |
 | 7 | Mandatory output validation: `TSql160Parser` reparse of full generated script plus inner dynamic SQL, structural/binding/preservation checks; parsing is not semantic proof; never execute SQL. | Safe decision |
 | 8 | Legacy generation/parsing APIs untouched; new types live in separate `Generation/DynamicSql` and `Models/DynamicSql` namespaces; no dependency from Analyzer/Analysis Model to generators. | Safe decision |
 | 9 | No shared generation framework with the future C# Code Generator; share only the Analysis Model; revisit sharing only after two real implementations. | Safe decision |
 | 10 | `RETURN` present in body → initial `RequiresManualReview` (no SQL); no automatic legacy-like RETURN rewrite. | Safe / confirm behavior |
 | 11 | Large preserved body embedded as safely chunked constant literals; only generator-trusted constant concatenation. | Safe decision |
+| 12 | Execution-scope review: whole-body `sp_executesql` is conditionally viable, not universally semantics-preserving; Section 8A scope-sensitive construct inventory and hard gates apply to every request. | Safe decision |
+| 13 | Generator-side full-source AST scope-sensitivity and parameter/variable closure scan is mandatory because the Analysis Model alone is insufficient (clause-limited usages; no control-flow/scope/module metadata); scan may only narrow eligibility and validate closure, never re-analyze/rewrite or bypass the analyzer. | Safe decision (implementation approach approval-required) |
+| 14 | Initial Mode A requires caller-supplied `ANSI_NULLS` and `QUOTED_IDENTIFIER` module settings (both ON) and a deterministic validated way to establish them in generated scripts; missing/mismatched/off → `RequiresManualReview`. | Safe / confirm request addition |
+| 15 | Ownership chaining does not apply to dynamic SQL; initial Mode A requires explicit caller/deployment permission verification acknowledgement or returns `RequiresManualReview`. | Safe / confirm request option |
+| 16 | Known scope-induced semantic changes always produce `RequiresManualReview` (no SQL); warnings are reserved for constructs preserved by the whole-body invariant and existing preserved partial/opaque analysis. | Safe decision |
+| 17 | Initial `RequiresManualReview` hard gates include `RETURN`, `@@PROCID`, `@@NESTLEVEL`, `ERROR_PROCEDURE`, `ERROR_LINE`, entry-reaching `@@ROWCOUNT`/`@@ERROR`, in-body `SET ANSI_NULLS`/`QUOTED_IDENTIFIER` and batch-control SET options, in-body `EXECUTE AS`/`REVERT`, TVP/cursor/user-defined-type parameters, unresolved/reference-only variables, and non-temp DDL/admin statements. | Safe / confirm scope |
 
 ### Alternatives considered and rejected (for the new generator)
 
@@ -964,6 +1459,21 @@ No phase modifies `Analysis/`, `Models/Join/`, `Models/Results/Join/`,
   and simpler. Rejected.
 - **Automatic optimization/removal in initial release:** prohibited without
   explicit reviewed transformation; deferred. Rejected.
+- **Treat whole-body `sp_executesql` wrapping as universally semantics-
+  preserving:** rejected because module identity/nesting/error-line/module
+  return code, entry/exit `@@ROWCOUNT`/`@@ERROR`, creation-time SET options,
+  ownership chaining, TVP/cursor/parameter metadata, and error/compile
+  boundaries can change behavior (Section 8A). Whole-body preservation is
+  conditionally viable only with the Section 8A gates.
+- **Compute execution-scope eligibility and closure from the Analysis Model
+  alone:** rejected because model parameter usages are clause-limited and the
+  model has no scope/control-flow/module/permission metadata; the full-source
+  AST eligibility/closure scanner is required (verification only, not semantic
+  re-analysis).
+- **Use warnings for known scope-induced semantic changes (for example
+  `@@PROCID`/`@@NESTLEVEL`/`ERROR_LINE` differences or ownership chaining):**
+  rejected; warnings must not hide known semantic changes, so those constructs
+  are hard `RequiresManualReview` gates.
 - **Modify Analyzer/Analysis Model to fill gaps as part of generator work:**
   out of scope; generator fails closed/preserves; future model enhancements
   are separate tasks.
@@ -983,6 +1493,21 @@ No phase modifies `Analysis/`, `Models/Join/`, `Models/Results/Join/`,
 6. Whether/when to mark legacy `StoredProcedureDynamicSqlGeneratorOld` and
    dead `DynamicSqlBuilder` obsolete or remove them; and whether a body-only
    legacy option is needed.
+7. Section 8A request additions (`AnsiNullsOn`, `QuotedIdentifierOn`,
+   `CallerPermissionsVerified`) and the generated-script mechanism for
+   establishing creation-time `SET ANSI_NULLS`/`SET QUOTED_IDENTIFIER`
+   settings (for example validated preamble/batches vs requiring them in the
+   preserved input script).
+8. Confirmation of the Section 8A initial hard-gate list, warning
+   classification, and exclusion of `ANSI_NULLS OFF`/`QUOTED_IDENTIFIER OFF`
+   modules from initial Mode A.
+9. Whether the generator-side full-source AST scope/closure scanner is owned
+   by the generator initially (recommended) or deferred in favor of future
+   Analysis Model/analyzer extensions; and confirmation that it is treated as
+   fail-closed eligibility verification, not analyzer replacement.
+10. Prioritization of future Analysis Model extensions (complete variable
+    usages/declarations, parameter READONLY/table-type/`VARYING`/offsets,
+    statement/control-flow/cursor/temp-table inventory).
 
 None of these is an architectural blocker; all defaults above follow existing
 conventions and safety rules.

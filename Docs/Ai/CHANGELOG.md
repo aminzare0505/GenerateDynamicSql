@@ -1,5 +1,190 @@
 # Changelog
 
+## 2026-12-20 — Phase 1 Dynamic SQL Generator implementation (Mode A, preservation-only)
+
+### Changes
+
+- Implemented the Phase 1 preservation-only Dynamic SQL Generator in
+  `GenerateDynamicSql/Generation/DynamicSql/` (namespace
+  `GenerateDynamicSql.Generation.DynamicSql`):
+  - public `DynamicSqlGenerationPipeline.Generate(DynamicSqlGenerationRequest)`
+    orchestrates staged request validation, source parsing/correspondence,
+    read-only Analysis Model validation, full-source AST scope/closure scan,
+    eligibility evaluation, structure/fragment planning, parameter planning,
+    deterministic wrapper assembly, and output/inner-SQL validation.
+  - internal components: `DynamicSqlInputValidator`,
+    `DynamicSqlAnalysisValidator`, `DynamicSqlSourceCorrespondence` (source
+    analyzer, parse/hash/type-snippet helpers), `DynamicSqlScopeSensitivityScanner`,
+    `DynamicSqlEligibilityEvaluator`, `DynamicSqlStructurePlanner` (with
+    `DynamicSqlFragmentSelector`), `DynamicSqlParameterPlanner`,
+    `DynamicSqlAssembler`, `DynamicSqlOutputValidator`, and
+    `DynamicSqlDiagnosticsBuilder`.
+- Added public contracts with XML documentation in
+  `GenerateDynamicSql/Models/DynamicSql/` and
+  `GenerateDynamicSql/Models/Results/DynamicSql/`: request, stored-procedure
+  metadata (`ProcedureName`, nullable `SchemaName`, `BodyStartOffset`,
+  `BodyLength`, optional `ExpectedSourceHash`, nullable `AnsiNullsOn`/
+  `QuotedIdentifierOn`), options (Mode `PreserveSemantics`,
+  `ChunkLargeSqlLiterals`, `IncludeSourceMappings`, `GeneratedVariablePrefix`
+  default `@__GDS_`, `CallerPermissionsVerified`,
+  `SelectedOptionalPredicateIds`), eligibility/status enums, diagnostics,
+  stable diagnostic codes (`DSG-INPUT-*`, `DSG-MODEL-*`, `DSG-OPTION-*`,
+  `DSG-GATE-*`, `DSG-WARN-*`, `DSG-INFO-*`, `DSG-FAIL-*`), generated parameter
+  info, source mappings, and result.
+- Implemented fail-closed Section 8A gates: complete body span and no outside
+  statements; `RETURN`; module identity (`@@PROCID`, `@@NESTLEVEL`,
+  `ERROR_PROCEDURE()`, `ERROR_LINE()`); entry-reaching `@@ROWCOUNT`/`@@ERROR`;
+  in-body `SET ANSI_NULLS`/`QUOTED_IDENTIFIER` and batch-control SET options;
+  in-body `EXECUTE AS`/`REVERT`; TVP/cursor/unsupported user-defined-type
+  parameters; unresolved/reference-only variables and duplicate declarations;
+  non-temp DDL/admin; `MERGE`; unresolved DML metadata;
+  `Unsupported`/`Unknown`/unrecognized constructs; missing/mismatched/off
+  module SET metadata; unverified caller permissions when schema objects/
+  procedures are referenced; generated-name collision exhaustion; parameter
+  closure failures. Whole-body preserved constructs/partial analysis produce
+  warnings only. `RequiresManualReview`/`Rejected`/`Failed` never return SQL;
+  invalid input/hash/correspondence is rejected; assembly/output-validation
+  failures return `Failed`.
+- Implemented parameter transfer from full-AST closure: only referenced scalar
+  procedure parameters are declared/bound, in declaration order, preserving
+  names/types/length/MAX/precision/scale/`OUTPUT`; locals/table variables/
+  cursors remain in the preserved batch and are never scalar-bound; nested
+  `EXEC` named-argument targets are not treated as outer references but are
+  collision-scanned; generated SQL variable names are collision-checked
+  against all discovered source names.
+- Implemented deterministic wrapper assembly preserving header/body/suffix
+  byte-for-byte: original header + fixed CRLF generated wrapper (single
+  `NVARCHAR(MAX)` declaration, assignment of escaped/chunked national string
+  literals joined by `+`, direct `sys.sp_executesql` call with optional
+  definitions/bindings) + original suffix; national literal escaping doubles
+  quotes, chunks at 4000 UTF-16 code units with surrogate-pair boundary
+  backoff; runtime values are never concatenated. Source mappings are emitted
+  when requested. Output validation reparses the generated script and inner
+  SQL with `TSql160Parser(initialQuotedIdentifiers: true)`, checks wrapper
+  shape, single `sys.sp_executesql`, 1:1 declaration/binding/type/`OUTPUT`/
+  order, decoded body equality with original body, header/suffix equality,
+  name uniqueness/collisions, and re-scans inner SQL for scope/closure gates.
+- Added `Docs/Ai/DYNAMIC_SQL_GENERATOR_USAGE.md` (concise implemented Phase 1
+  developer usage guide covering API usage, request requirements,
+  eligibility/hard gates, parameter transfer, body preservation, diagnostics,
+  unsupported patterns, validation guarantees/limitations); updated
+  `Docs/Ai/DYNAMIC_SQL_GENERATOR_ARCHITECTURE.md` status/implementation
+  section references/phases/folder list, and updated
+  `Docs/Ai/PROJECT_CONTEXT.md` status/layout/rules/docs index/known gaps.
+
+### Preserved Behavior / Verification
+
+- Existing public APIs and legacy generator/parsing/analyzer/analysis-model
+  code and report behavior were not modified; `SqlJoinUsageAnalysisResult` and
+  the caller's Analysis Model snapshot are never mutated. No database/SQL
+  execution was performed (`TSql160Parser` parse/reparse in memory only).
+- No repository test project/file or diagnostic runner was created, modified,
+  deleted, or run. Verification used a temporary external harness outside the
+  repository (removed after use) covering representative success, warning,
+  manual-review, rejection, output-validation/inner-scan paths, parameter
+  type/default/`OUTPUT`/unused/collision cases, nested `EXEC` named arguments,
+  literal chunking/escaping (including quotes/surrogates), header/suffix
+  preservation, `GO` suffix, `CREATE OR ALTER`/`ALTER`, and key
+  scope/DDL/DML gates. Build: 0 errors; only the two pre-existing `CS8602`
+  warnings in legacy `StoredProcedureDynamicSqlGenerator.cs` (lines 162, 216)
+  plus no XML-doc warnings for the new public contracts.
+- Unverified: actual SQL Server execution/deployment compatibility, semantic
+  equivalence under runtime/permission/ownership-chaining/settings/collation
+  conditions, Mode B/C, `RETURN` lowering, partial-body transformation, and
+  C# Code Generator. Reparse/structural validation is not semantic proof; no
+  SQL Server compatibility is claimed. Case-sensitive collation identifier
+  behavior and opaque nested dynamic/`EXEC` text remain documented limitations.
+
+## 2026-12-20 — Execution-scope feasibility review and conservative preserve-semantics eligibility (documentation only)
+
+### Changes
+
+- Added **Section 8A** to `Docs/Ai/DYNAMIC_SQL_GENERATOR_ARCHITECTURE.md`:
+  execution-scope semantics of `sys.sp_executesql` vs. a stored procedure
+  module; feasibility conclusion (whole-body preservation conditionally
+  viable, not universally semantics-preserving); scope-sensitive construct
+  inventory with verified ScriptDom node types, detection reliability
+  (`Reliable`/`Partial`/`Unsupported`), current Analysis Model detection and
+  model gaps; required generator-side full-source AST scope/closure scan
+  capabilities; conservative eligibility rules, hard gates, decision table
+  with examples, initial boundaries/unsupported constructs, residual
+  limitations, validation of eight parameter/variable transfer assumptions,
+  and sources consulted.
+- Added cross-references/cross-cutting updates in the architecture document:
+  Scope gates as hard eligibility input (Sections 1, 5, 8), proposed request
+  additions `AnsiNullsOn`/`QuotedIdentifierOn` and
+  `CallerPermissionsVerified` (Section 4), parameter closure note (Section 7),
+  full-AST validation/header invariants (Sections 9–10), scope-related
+  unsupported/limitation rows (Section 11), scanner file in proposed folder
+  structure (Section 14), implementation phases 3–5 updated (Section 15), and
+  decisions #12–#17, rejected alternatives, and approval-required items 7–10
+  (Section 16).
+- Updated `Docs/Ai/PROJECT_CONTEXT.md` (last updated, execution-scope review
+  summary, working rule, docs index, known-gaps summary) and this changelog.
+  `ANALYSIS_MODEL_CODE_GENERATION_CONTRACT.md` and other docs were not
+  modified because the contract's existing rules/gaps remain accurate and the
+  new gates are generator-side design.
+
+### Findings
+
+- `sp_executesql` executes as a separate compiled batch/scope: outer variables
+  and cursors are inaccessible; local variables/cursors inside are invisible
+  outside; database-context changes end at the `sp_executesql` statement;
+  `@@NESTLEVEL` increases; the dynamic batch is not the named module.
+- Whole-body moves preserve relative statement execution, statement-adjacent
+  `@@ROWCOUNT`/`@@ERROR`, `SCOPE_IDENTITY()` scope, session identity/table
+  scope, temp-table lifetime relative to module exit, and same-batch
+  `TRY...CATCH` error message/number/severity/state, but change or risk:
+  module identity (`@@PROCID`), `@@NESTLEVEL`, `ERROR_PROCEDURE()`/
+  `ERROR_LINE()`, entry-reaching `@@ROWCOUNT`/`@@ERROR`, `RETURN` behavior
+  (return-with-value illegal in dynamic SQL; return code not propagated),
+  creation-time `ANSI_NULLS`/`QUOTED_IDENTIFIER` settings (and in-body
+  `SET QUOTED_IDENTIFIER`/`SET ANSI_NULLS` behavior), ownership chaining/
+  caller permissions (dynamic SQL has no owner), table-valued/cursor/
+  user-defined-type parameter binding (model lacks `READONLY`/table-type/
+  `VARYING` metadata), `EXECUTE AS`/`REVERT` body statements, and compile-time/
+  caller-visible exit state.
+- The Analysis Model alone cannot establish eligibility or parameter closure:
+  usages are collected only in analyzed query/DML clauses (and queries without
+  `FROM` are skipped) while the model lacks control-flow, scope/error/module,
+  cursor, transaction, SET, temp-table-in-contract, and permission metadata.
+  Initial Mode A therefore needs the generator-side full-source AST scan (a
+  fail-closed eligibility/closure check, not semantic re-analysis) plus
+  caller-supplied module SET metadata and explicit permission verification.
+- Verified ScriptDom `180.154.0` node types used in the inventory include
+  `GlobalVariableExpression`, `FunctionCall`, `ParameterlessCall`,
+  `ProcedureParameter` (`Modifier`, `IsVarying`), `ReturnStatement`,
+  `GoToStatement`, `LabelStatement`, `TryCatchStatement`, `ThrowStatement`
+  (not `RaiserrorStatement`), `RaiseErrorStatement`,
+  `WaitForStatement`, transaction/cursor nodes, `ExecuteStatement`/
+  `ExecuteSpecification`/`ExecutableProcedureReference`/`ExecutableStringList`/
+  `ExecuteParameter`, `ExecuteAsStatement`/`RevertStatement`,
+  `DeclareTableVariableStatement`, `CreateTableStatement`, `SelectStatement.Into`,
+  `VariableTableReference`, `DropTableStatement`, `TruncateTableStatement`,
+  `UseStatement`, `PredicateSetStatement` (option flags),
+  `SetRowCountStatement`, `SetCommandStatement`/`GeneralSetCommand`,
+  `SetTransactionIsolationLevelStatement`, `SetIdentityInsertStatement`,
+  `SetStatisticsStatement`, `SetTextSizeStatement`, `CreateProcedureStatement`,
+  `CreateOrAlterProcedureStatement`, `AlterProcedureStatement`, and
+  `ExecuteAsProcedureOption`/`ExecuteAsClause`.
+
+### Preserved Behavior / Verification
+
+- Documentation-only change: no Dynamic SQL Generator, Analyzer, Analysis
+  Model, legacy generator, test project/test file, or diagnostic runner file
+  was created, modified, deleted, or run. No SQL was executed and no database
+  was accessed (scope semantics were verified from documentation and static
+  AST inspection only). No build was required/performed.
+- AST verification used an external temporary PowerShell/ScriptDom harness
+  outside the repository with the installed package
+  `Microsoft.SqlServer.TransactSql.ScriptDom` `180.154.0`
+  (`TSql160Parser(initialQuotedIdentifiers: true)`); it only parsed snippets
+  and reflected node types/properties. The temporary harness directory was
+  removed after the review, leaving no repository test/diagnostic artifacts.
+- Existing architecture/compatibility decisions remain in force; Section 8A
+  adds fail-closed gates and documented gaps without changing the Analysis
+  Model contract, Analyzer, or legacy APIs.
+
 ## 2026-12-19 — Dynamic SQL Generator architecture and technical design (documentation only)
 
 ### Changes

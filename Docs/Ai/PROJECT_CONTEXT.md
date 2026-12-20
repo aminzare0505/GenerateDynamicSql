@@ -1,6 +1,6 @@
 # Project Context — GenerateDynamicSql
 
-Last updated: 2026-12-19
+Last updated: 2026-12-20
 
 ## What This Repository Is
 
@@ -9,16 +9,31 @@ built on `Microsoft.SqlServer.TransactSql.ScriptDom` `180.154.0`. It parses
 T-SQL and analyzes JOIN usage, query/DML scopes, predicates/fragments, and
 parameters from a `TSqlFragment`.
 
-The repository is currently in the **analysis-model and readiness stage**:
+The repository is currently in the **Phase 1 Dynamic SQL Generator
+implemented** stage:
 
 - SQL analysis is implemented as a pure in-memory AST feature.
-- The future **Dynamic SQL Generator** (`sp_executesql` body generation) and
-  **C# Code Generator** are not implemented yet.
-- The analysis model is the shared input contract for both future consumers.
-- The proposed future Dynamic SQL Generator architecture (not implemented) is
-  documented in `Docs/Ai/DYNAMIC_SQL_GENERATOR_ARCHITECTURE.md`; existing
-  `Generation/` classes are legacy whole-body wrappers that do not consume the
-  analysis model.
+- The **Dynamic SQL Generator** Phase 1 (Mode A, preservation-only
+  `sp_executesql` wrapping of a complete stored procedure) is implemented as
+  `DynamicSqlGenerationPipeline` in `GenerateDynamicSql/Generation/DynamicSql/`
+  with public contracts in `GenerateDynamicSql/Models/DynamicSql/` and
+  `GenerateDynamicSql/Models/Results/DynamicSql/`. Mode B (parameter-dependent
+  query construction), Mode C (optimization), and the **C# Code Generator**
+  are not implemented.
+- The analysis model is the shared input contract for both generators; the
+  Dynamic SQL Generator consumes `SqlJoinUsageAnalysisResult` read-only and
+  never mutates it.
+- The Dynamic SQL Generator architecture (including the 2026-12-20
+  execution-scope feasibility review, Architecture Section 8A) is documented in
+  `Docs/Ai/DYNAMIC_SQL_GENERATOR_ARCHITECTURE.md`; implemented API usage and
+  behavior are in `Docs/Ai/DYNAMIC_SQL_GENERATOR_USAGE.md`. Existing legacy
+  `Generation/` classes are unchanged whole-body wrappers that do not consume
+  the analysis model.
+- Section 8A requires a generator-side full-source AST scope/closure scan plus
+  caller-supplied module `ANSI_NULLS`/`QUOTED_IDENTIFIER` metadata and explicit
+  caller-permission/ownership-chaining verification; these are implemented in
+  the Phase 1 pipeline. No analyzer, analysis-model, or legacy generator code
+  was changed, and no SQL is executed or database accessed.
 
 The analyzer never executes SQL, never touches a database, and never removes or
 rewrites JOINs, predicates, or SQL fragments.
@@ -33,7 +48,9 @@ rewrites JOINs, predicates, or SQL fragments.
 | `GenerateDynamicSql/Models/Results/Join/` | Top-level analysis/pipeline results (`SqlJoinUsageAnalysisResult`, `SqlJoinAnalysisPipelineResult`). |
 | `GenerateDynamicSql/Builders/` | Report builders (`SqlJoinReportBuilder`); report entries mirror JOIN analysis one-to-one. |
 | `GenerateDynamicSql/Pipelines/` | `SqlJoinAnalysisPipeline` (analysis + report). |
-| `GenerateDynamicSql/Generation/` | Existing generation helpers (for example `StoredProcedureDynamicSqlGenerator`); not part of the JOIN analysis model. |
+| `GenerateDynamicSql/Generation/` | Existing legacy generation helpers (for example `StoredProcedureDynamicSqlGenerator`); not part of the JOIN analysis model. |
+| `GenerateDynamicSql/Generation/DynamicSql/` | Phase 1 Dynamic SQL Generator: public `DynamicSqlGenerationPipeline` and internal validation/scan/eligibility/planning/assembly/output-validation components. |
+| `GenerateDynamicSql/Models/DynamicSql/` and `GenerateDynamicSql/Models/Results/DynamicSql/` | Public Dynamic SQL Generator contracts (request/procedure metadata/options/diagnostics/parameter/mapping models and result/status). |
 | `GenerateDynamicSql/Analysis/TemporaryTables/` and related | Temporary-table analysis and other existing helpers. |
 | `GenerateDynamicSqlTest/` | Existing local test/diagnostic runner project; **do not create, modify, delete, or run test files/runners** during review tasks. |
 | `Docs/Ai/` | Current architecture, operator guide, diagnostics, data dictionary, changelog, and generation contract. |
@@ -124,10 +141,18 @@ generator-facing contract is `Docs/Ai/ANALYSIS_MODEL_CODE_GENERATION_CONTRACT.md
 
 ## Working Rules and Guardrails
 
-- Do not implement the Dynamic SQL or C# generators unless explicitly asked.
+- Do not implement Mode B/Mode C Dynamic SQL generation, extend the generator
+  beyond Phase 1, or implement the C# Code Generator unless explicitly asked.
+  Preserve Mode A fail-closed eligibility and the existing legacy APIs.
 - Preserve three-valued SQL logic, operator precedence, negation, and outer
   join semantics. Never treat optionality/unused flags as automatic removal
   permission. All runtime values in future generated SQL must be parameterized.
+- Treat execution-scope semantics as mandatory eligibility gates for
+  generation (Architecture Section 8A): whole-body `sp_executesql` wrapping is
+  not universally semantics-preserving; known scope-induced semantic changes
+  require `RequiresManualReview` (never warnings), warnings are only for
+  whole-body-preserved constructs/partial analysis, and syntactic reparse is
+  not semantic proof.
 - Keep analysis model and report model decoupled: `SqlJoinReportEntry` mirrors
   `SqlJoinInfo`, while scopes/predicates/fragments/parameters/DML live in the
   analysis result only.
@@ -147,7 +172,8 @@ generator-facing contract is `Docs/Ai/ANALYSIS_MODEL_CODE_GENERATION_CONTRACT.md
 | `Docs/Ai/JOIN_USAGE_ANALYSIS.md` | Detailed technical architecture, model semantics, supported constructs, limitations, performance notes. |
 | `Docs/Ai/JOIN_USAGE_ANALYSIS_GUIDE.md` | Operator/developer guide: invocation, field-by-field interpretation, examples, extension guide, troubleshooting. |
 | `Docs/Ai/ANALYSIS_MODEL_CODE_GENERATION_CONTRACT.md` | Ten-section readiness contract for future Dynamic SQL and C# generators. |
-| `Docs/Ai/DYNAMIC_SQL_GENERATOR_ARCHITECTURE.md` | Proposed (not implemented) Dynamic SQL Generator architecture: existing assessment, input/output contracts, modes, reconstruction/parameter safety, eligibility, validation, folder layout, phases, and decisions. |
+| `Docs/Ai/DYNAMIC_SQL_GENERATOR_ARCHITECTURE.md` | Dynamic SQL Generator architecture and design (Phase 1/Mode A implemented 2026-12-20; Mode B/C proposed/deferred): existing assessment, input/output contracts, modes, reconstruction/parameter safety, eligibility, validation, folder layout, phases, decisions, and Section 8A execution-scope semantics/conservative preservation eligibility (scope inventory, AST detection, model gaps, parameter-transfer assumptions, hard gates). |
+| `Docs/Ai/DYNAMIC_SQL_GENERATOR_USAGE.md` | Implemented Phase 1 developer usage guide: public API, request requirements, eligibility/hard gates, parameter transfer, body preservation/wrapper, diagnostics, unsupported patterns, validation guarantees/limitations. |
 | `Docs/Ai/DML_JOIN_DIAGNOSTICS.md` | Recorded diagnostic scenarios and observations (reference, not tests). |
 | `Docs/Ai/DATABASE_DATA_DICTIONARY.md` | Confirms the analysis feature has no database schema/data impact. |
 | `Docs/Ai/CHANGELOG.md` | Chronological changes, findings, preserved behavior, verification, and limitations. |
@@ -165,3 +191,18 @@ generator-facing contract is `Docs/Ai/ANALYSIS_MODEL_CODE_GENERATION_CONTRACT.md
   case-sensitive collations are not modeled.
 - Scope offsets point at root specifications, not full statement/CTE/UNION
   wrappers.
+- Execution-scope/metadata gaps (Architecture Section 8A): the main Analysis
+  Model does not expose `RETURN`, control flow, `TRY...CATCH`/error functions,
+  transactions, cursors, temporary tables (separate helper not in the
+  generation contract), module/identity/global variables, SET options, or
+  permissions; parameter usages cover only analyzed query/DML clauses (missing
+  `SET`, `INSERT ... VALUES`, `IF`/`WHILE`, `EXEC` args, `PRINT`,
+  `RAISERROR`/`THROW`, `WAITFOR`, `RETURN`, `FETCH ... INTO`, cursor ops, and
+  nested dynamic SQL bindings); parameter metadata lacks declaration offsets,
+  TVP `READONLY`/table-type classification, and cursor `VARYING`/type flags;
+  creation-time `ANSI_NULLS`/`QUOTED_IDENTIFIER` and caller permission/ownership
+  metadata are not modeled. Phase 1 Mode A therefore uses a generator-side
+  full-source AST scope/closure verification scan plus caller-supplied
+  metadata/preconditions, not just the model. Reparse is syntactic/structural
+  validation only; SQL Server execution compatibility is not claimed or
+  executed-verified.
