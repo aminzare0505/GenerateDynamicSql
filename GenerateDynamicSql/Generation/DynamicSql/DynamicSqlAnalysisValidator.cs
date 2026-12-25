@@ -48,12 +48,20 @@ namespace GenerateDynamicSql.Generation.DynamicSql
                 source,
                 scriptLength,
                 diagnostics);
+
+            if (diagnostics.Any(d => IsRejection(d)))
+                return diagnostics;
+
             var fragmentsById = ValidateFragments(
                 analysis,
                 source,
                 scopesById,
                 scriptLength,
                 diagnostics);
+
+            if (diagnostics.Any(d => IsRejection(d)))
+                return diagnostics;
+
             var predicatesById = ValidatePredicates(
                 analysis,
                 source,
@@ -61,10 +69,17 @@ namespace GenerateDynamicSql.Generation.DynamicSql
                 fragmentsById,
                 diagnostics);
 
+            if (diagnostics.Any(d => IsRejection(d)))
+                return diagnostics;
+
             ValidateJoinsAndDataModifications(
                 analysis,
                 scopesById,
                 diagnostics);
+
+            if (diagnostics.Any(d => IsRejection(d)))
+                return diagnostics;
+
             ValidateParameters(
                 analysis,
                 source,
@@ -73,6 +88,10 @@ namespace GenerateDynamicSql.Generation.DynamicSql
                 predicatesById,
                 scriptLength,
                 diagnostics);
+
+            if (diagnostics.Any(d => IsRejection(d)))
+                return diagnostics;
+
             ValidateDeclarationsAgainstAst(
                 analysis,
                 source,
@@ -542,54 +561,11 @@ namespace GenerateDynamicSql.Generation.DynamicSql
                     }
                 }
 
-                if (predicate.ParentPredicateId.HasValue)
-                {
-                    if (!predicatesById.TryGetValue(
-                            predicate.ParentPredicateId.Value,
-                            out var parent))
-                    {
-                        if (!analysis.Predicates.Any(p =>
-                                p != null &&
-                                p.PredicateId == predicate.ParentPredicateId.Value))
-                        {
-                            AddRejected(
-                                diagnostics,
-                                DynamicSqlDiagnosticCodes.ModelReferentialIntegrity,
-                                $"Predicate {predicate.PredicateId} references missing parent predicate {predicate.ParentPredicateId.Value}.",
-                                predicateId: predicate.PredicateId);
-                        }
-                    }
-                    else
-                    {
-                        if (predicate.ScopeId != parent.ScopeId)
-                        {
-                            AddRejected(
-                                diagnostics,
-                                DynamicSqlDiagnosticCodes.ModelReferentialIntegrity,
-                                $"Predicate {predicate.PredicateId} and parent predicate {parent.PredicateId} belong to different scopes.",
-                                predicateId: predicate.PredicateId);
-                        }
-
-                        var parentFragment = parent.Fragment;
-                        if (parentFragment != null &&
-                            !IsSpanWithin(
-                                fragment.StartOffset,
-                                fragment.FragmentLength,
-                                parentFragment.StartOffset,
-                                parentFragment.FragmentLength))
-                        {
-                            AddRejected(
-                                diagnostics,
-                                DynamicSqlDiagnosticCodes.PredicateAnchorMismatch,
-                                $"Predicate {predicate.PredicateId} span is not contained within parent predicate {parent.PredicateId}.",
-                                predicateId: predicate.PredicateId);
-                        }
-                    }
-                }
             }
 
             // Parent references may point to predicates declared later in the
-            // collection; complete those referential checks using all IDs.
+            // collection; validate all parent relationships after every
+            // predicate has been indexed so results do not depend on order.
             var allPredicateIds = analysis.Predicates
                 .Where(p => p != null)
                 .Select(p => p.PredicateId)
@@ -597,13 +573,48 @@ namespace GenerateDynamicSql.Generation.DynamicSql
 
             foreach (var predicate in predicatesById.Values)
             {
-                if (predicate.ParentPredicateId.HasValue &&
-                    !allPredicateIds.Contains(predicate.ParentPredicateId.Value))
+                if (!predicate.ParentPredicateId.HasValue)
+                    continue;
+
+                var parentPredicateId = predicate.ParentPredicateId.Value;
+
+                if (!allPredicateIds.Contains(parentPredicateId))
                 {
                     AddRejected(
                         diagnostics,
                         DynamicSqlDiagnosticCodes.ModelReferentialIntegrity,
-                        $"Predicate {predicate.PredicateId} references missing parent predicate {predicate.ParentPredicateId.Value}.",
+                        $"Predicate {predicate.PredicateId} references missing parent predicate {parentPredicateId}.",
+                        predicateId: predicate.PredicateId);
+                    continue;
+                }
+
+                if (!predicatesById.TryGetValue(parentPredicateId, out var parent))
+                    continue;
+
+                if (predicate.ScopeId != parent.ScopeId)
+                {
+                    AddRejected(
+                        diagnostics,
+                        DynamicSqlDiagnosticCodes.ModelReferentialIntegrity,
+                        $"Predicate {predicate.PredicateId} and parent predicate {parent.PredicateId} belong to different scopes.",
+                        predicateId: predicate.PredicateId);
+                }
+
+                var parentFragment = parent.Fragment;
+                var fragment = predicate.Fragment;
+
+                if (parentFragment != null &&
+                    fragment != null &&
+                    !IsSpanWithin(
+                        fragment.StartOffset,
+                        fragment.FragmentLength,
+                        parentFragment.StartOffset,
+                        parentFragment.FragmentLength))
+                {
+                    AddRejected(
+                        diagnostics,
+                        DynamicSqlDiagnosticCodes.PredicateAnchorMismatch,
+                        $"Predicate {predicate.PredicateId} span is not contained within parent predicate {parent.PredicateId}.",
                         predicateId: predicate.PredicateId);
                 }
             }
@@ -994,9 +1005,22 @@ namespace GenerateDynamicSql.Generation.DynamicSql
             DynamicSqlSourceInfo source,
             ICollection<DynamicSqlGenerationDiagnostic> diagnostics)
         {
-            var declaredModelParameters = analysis.Parameters
-                .Where(p => p != null && p.IsDeclared)
-                .ToDictionary(p => p.Name, StringComparer.OrdinalIgnoreCase);
+            var declaredModelParameters =
+                new Dictionary<string, SqlParameterAnalysisInfo>(
+                    StringComparer.OrdinalIgnoreCase);
+
+            foreach (var parameter in analysis.Parameters)
+            {
+                if (parameter == null ||
+                    !parameter.IsDeclared ||
+                    string.IsNullOrWhiteSpace(parameter.Name))
+                {
+                    continue;
+                }
+
+                if (!declaredModelParameters.ContainsKey(parameter.Name))
+                    declaredModelParameters[parameter.Name] = parameter;
+            }
 
             var astProcedureParameters = source.ProcedureParameters;
             var procedureParameterNames = new HashSet<string>(

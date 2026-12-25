@@ -1,16 +1,23 @@
 # Dynamic SQL Generator — Architecture and Technical Design
 
-Last updated: 2026-12-20
+Last updated: 2026-12-21
 
-Status: **Phase 1 (Mode A, preservation-only) implemented 2026-12-20.**
-`DynamicSqlGenerationPipeline` and its public contracts now implement the
-design in this document (initial release: Mode A only). Mode B, Mode C, and
-the future C# Code Generator remain proposed/deferred. The Analyzer, Analysis
-Model, and legacy generator/parsing APIs are unchanged. Sections below retain
-the approved design rationale, including the 2026-12-20 execution-scope
-feasibility review and conservative preserve-semantics eligibility rules
-(Section 8A). For implemented API usage, see
-`Docs/Ai/DYNAMIC_SQL_GENERATOR_USAGE.md`.
+Status: **Phase 1 (Mode A, preservation-only) implemented 2026-12-20;
+hardening review applied 2026-12-20.** `DynamicSqlGenerationPipeline` and its
+public contracts implement the design in this document (initial release:
+Mode A only). Mode B, Mode C, and the future C# Code Generator remain
+proposed/deferred. The Analyzer, Analysis Model, and legacy generator/parsing
+APIs are unchanged. Sections below retain the approved design rationale,
+including the 2026-12-20 execution-scope feasibility review and conservative
+preserve-semantics eligibility rules (Section 8A); Section 17 records the
+Phase 1 hardening findings and fixes. For implemented API usage, see
+`Docs/Ai/DYNAMIC_SQL_GENERATOR_USAGE.md`; for product-level vision, platform
+strategy, development priority, Build Only vs Build & Execute, future
+standalone-query/C# requirements, and the product roadmap, see
+`Docs/Ai/GENERATE_DYNAMIC_SQL_PRODUCT_ARCHITECTURE.md`. This document remains
+the technical design for the stored-procedure Dynamic SQL Generator; future
+product Phase 2 optional-predicate work must be reconciled with the deferred
+Mode B design below before implementation.
 
 Related documents:
 
@@ -416,10 +423,20 @@ text. Full AST re-rendering or raw offset concatenation alone are rejected.
 - **Literal embedding:** the body is embedded as trusted SQL text in
   `N'...'`; single quotes escaped (`'` → `''`) and any escaping applied per
   chunk without splitting escape pairs. Large bodies are split into adjacent
-  constant literals (`N'chunk1' + N'chunk2' ...`) joined at assembly time;
-  only generator-emitted constant text is concatenated, never parameter
-  values. Chunk boundaries are chosen safely (e.g., by source characters
-  while respecting escape pairs/tokens) and the assembled script is reparsed.
+  constant literals at 4000 UTF-16 code units, backing off one code unit at a
+  surrogate-pair boundary; only generator-emitted constant text is
+  concatenated, never parameter values. **Truncation safety:** SQL Server
+  derives concatenation result types from operands, so a chain of bounded
+  non-MAX national literals can be capped/truncated before assignment even
+  when the destination is `NVARCHAR(MAX)`. The first literal is therefore
+  wrapped as `CAST(N'chunk1' AS NVARCHAR(MAX))` followed by `+ N'chunk2' ...`,
+  making every left-associative intermediate result `NVARCHAR(MAX)`.
+  Parameter-definition text uses the same max-typed literal expression, but
+  because `EXECUTE` arguments must be variables/constants rather than scalar
+  expressions it is assigned to a second generated `NVARCHAR(MAX)` variable
+  and that variable is passed to `sys.sp_executesql`. The assembled script is
+  reparsed and the decoded literal expression must equal the original text
+  byte-for-byte and be provably max-typed.
 - **Source order:** assembly follows original source order; generated
   preamble replaces only the body region between validated header/suffix.
 - **Reconstruction for Mode B (later):** use validated source-span
@@ -622,8 +639,9 @@ upgraded to success.
 
 ## 8A. Execution-Scope Semantics and Conservative Preserve-Semantics Eligibility (Feasibility Review)
 
-Added 2026-12-20. Status: **proposed feasibility review and eligibility design;
-no code implemented**. This section determines whether executing a stored
+Added 2026-12-20. Status: **Phase 1 implementation and hardening review
+completed 2026-12-20** (this section remains the eligibility design and
+verified AST inventory). This section determines whether executing a stored
 procedure body through `sys.sp_executesql` preserves original SQL Server
 behavior. It refines Sections 4, 5, 7, 8, 9 and 11; where a gate here conflicts
 with a generic Mode A preserve-all statement, this section's fail-closed gate
@@ -1005,15 +1023,22 @@ whole-body span; all "with metadata/permissions verified" means
 - The structure plan is immutable and ordered; assembly uses `StringBuilder`
   with precomputed validated slices and a deterministic layout (stable line
   endings within generated text; preserved spans retain original bytes).
-- **Mode A layout (implemented):**
+- **Mode A layout (implemented, hardened):**
   1. Original header slice `OriginalScript[0..BodyStartOffset)`.
-  2. Generated dynamic-SQL variables (`DECLARE @__GDS_Sql NVARCHAR(MAX);`).
-  3. Assignment of the preserved original body as one or more escaped
-     `N'...'` literals joined by `+` when chunking is required.
-  4. `EXEC sys.sp_executesql @__GDS_Sql [, N'<parameter definitions>',
-     <parameter bindings>];` only when bindings exist; no empty definition
-     argument when there are none.
-  5. Original suffix slice.
+  2. `DECLARE @__GDS_Sql NVARCHAR(MAX);` and, when procedure parameters are
+     transferred, a collision-free second declaration
+     `DECLARE @__GDS_Params NVARCHAR(MAX);`.
+  3. Assignment of the preserved original body as a max-typed escaped
+     national literal expression: `CAST(N'...' AS NVARCHAR(MAX))` followed by
+     `+ N'...'` chunks when chunking is required.
+  4. When parameters are transferred: assignment of the parameter-definitions
+     text to the second variable using the same max-typed literal expression.
+     A second variable is required because `EXECUTE` arguments cannot be cast
+     expressions.
+  5. `EXEC sys.sp_executesql @__GDS_Sql[, @__GDS_Params, <parameter bindings>];`
+     (no definitions/binding arguments when no procedure parameters are
+     referenced).
+  6. Original suffix slice.
 - Parameter definitions/bindings are emitted from the validated parameter
   plan; order is deterministic (e.g., source/parameter declaration order from
   the analysis result), with names/types/OUTPUT preserved.
@@ -1031,15 +1056,20 @@ generation failures (with line/column/message), never as success.
 
 Required checks beyond parse success:
 
-1. **Structural identity of preserved spans:** generated header/suffix equal
-   the original slices; the embedded dynamic SQL body equals the original
-   body text after literal unescaping (Mode A; for future Mode B, unmodified
-   regions still match the plan).
+1. **Structural identity of preserved spans:** structure-plan offsets and
+   header/body/suffix slices reproduce `OriginalScript` and the request body
+   span byte-for-byte; generated header/suffix equal the original slices; the
+   embedded dynamic SQL body equals the original body text after literal
+   unescaping (Mode A; for future Mode B, unmodified regions still match the
+   plan); source mappings (when present) point to the exact preserved and
+   generated regions.
 2. **Wrapper shape:** exactly one well-formed `sp_executesql` execution per
-   planned variant; every declared parameter name is unique
+   planned variant; declaration count/names match the plan; every declared
+   variable is `NVARCHAR(MAX)`; every declared parameter name is unique
    (case-insensitive); every binding corresponds to a declaration; declared
-   names/types/OUTPUT match the parameter plan; no undeclared identifier is
-   referenced in the generated wrapper.
+   names/types/OUTPUT match both the parameter plan and the validated source
+   procedure-parameter AST metadata in declaration order; no undeclared
+   identifier is referenced in the generated wrapper.
 3. **Inner SQL validation:** extract the generated dynamic SQL string
    (Mode A: the constant literal content; Mode B: each emitted variant) and
    parse it with `TSql160Parser`; verify zero parse errors and no validation
@@ -1049,12 +1079,16 @@ Required checks beyond parse success:
    flag any closure violation. Re-run the Section 8A scope-sensitivity gate on
    the reparsed inner SQL so no gated construct can slip through assembly.
 4. **Escape and injection check:** confirm literal escaping generated exactly
-   the planned SQL text (no stray quotes/terminators), no parameter values
-   appear in generated literals, and no user input was interpolated into
-   wrapper text.
+   the planned SQL text (no stray quotes/terminators), the literal expression
+   is built only from national string literals and `NVARCHAR(MAX)` casts
+   joined by `+` with the final/intermediate expression max-typed, no
+   parameter values appear in generated literals, and no user input was
+   interpolated into wrapper text.
 5. **Plan conformance:** every planned edit is present exactly once; only
    planned spans differ; no overlap; generated variable names do not collide
-   with source/parameter names discovered by the full AST scan.
+   with source/parameter names discovered by the full AST scan; the
+   parameter-definitions variable/assignment and its decoded text match the
+   plan and reparse as valid parameter definitions.
 6. **Procedure/header invariants:** the procedure wrapper type/name/schema and
    parameter list match the request; whole-body preservation is complete
    (no missing/extra statements); module SET-option metadata and permission
@@ -1252,6 +1286,41 @@ other, and the Analysis Model/Analyzer depend on neither.
 
 **Approval-required:** confirm that no shared generation utilities project/
 folder is created in the initial implementation.
+
+### Shared-model compatibility and future C# readiness (2026-12-20 hardening review)
+
+- The Phase 1 hardening review modified no files under `Models/Join/`,
+  `Models/Results/Join/`, `Analysis/Join/`, or `Pipelines/`. The Dynamic SQL
+  Generator still treats `SqlJoinUsageAnalysisResult` as a read-only snapshot,
+  adds no generator-specific state to shared model instances, and requires no
+  Dynamic SQL-only fields from the shared contract. Full-source AST
+  closure/eligibility checks remain generator-side verification and do not
+  populate or redefine shared model semantics.
+- **Already supported for C# consumers:** procedure/parameter
+  declarations and scalar type metadata (`DataType`, length/`MAX`,
+  precision/scale, default text, `OUTPUT`, nullability), query scopes and
+  scope relationships, tables/aliases/source kinds, JOIN usage flags, predicate
+  trees and fragments (including referenced columns/parameters and optionality
+  signals), DML metadata, analysis status/confidence, and source offsets for
+  scopes/predicates/fragments/usages.
+- **Missing but essential before a general C# Code Generator implementation:**
+  result-set/column schema metadata (names, SQL types, nullability) for typed
+  result mapping; explicit procedure-parameter declaration order/offsets;
+  complete parameter usage and statement/control-flow inventory beyond the
+  analyzed query/DML clauses; `RETURN`/return-value metadata; and
+  TVP `READONLY`/table-type and cursor `VARYING`/type-kind flags for signature
+  mapping (currently fail-closed in the Dynamic SQL path).
+- **Missing but safely postponable for an initial fail-closed C# generator:**
+  full MERGE/INSERT target/column and `OUTPUT`-clause modeling, CTE/UNION
+  lineage, main-model temporary-table/transaction/cursor/error inventories,
+  module `ANSI_NULLS`/`QUOTED_IDENTIFIER` metadata, and collation details.
+  These can be added after C# generation scope is defined; until then the C#
+  generator should preserve/fail closed using the same documented gaps.
+- **Generator-specific (must not be added to the shared Analysis Model):**
+  C# type/nullability mapping conventions, class/method/using/namespace and
+  ADO.NET command construction, C# formatting; and Dynamic SQL
+  wrapper/escape/chunking/`sp_executesql` binding mechanics or Dynamic
+  SQL-specific eligibility/option/diagnostic models.
 
 ## 13. Performance Considerations
 
@@ -1511,3 +1580,93 @@ No phase modifies `Analysis/`, `Models/Join/`, `Models/Results/Join/`,
 
 None of these is an architectural blocker; all defaults above follow existing
 conventions and safety rules.
+
+## 17. Phase 1 Hardening Review (2026-12-20)
+
+Applied after the initial Mode A implementation and before any SQL Server
+runtime validation. The review remained preservation-only (no JOIN/predicate
+rewriting, optimization, partial-body generation, Mode B/C, or RETURN
+lowering) and did not change the Analyzer, shared Analysis Model, or legacy
+APIs.
+
+### Verified defects and fixes
+
+1. **Literal concatenation truncation risk (critical).** Chunked national
+   literals (`N'chunk1' + N'chunk2' ...`) were bounded non-MAX `nvarchar`
+   operands; SQL Server expression typing can cap the concatenation result at
+   the non-LOB limit and silently truncate before assignment to an
+   `NVARCHAR(MAX)` variable. Fixed by emitting
+   `CAST(N'<first chunk>' AS NVARCHAR(MAX)) + N'<next>' ...`, making the
+   left-associative chain max-typed throughout. Both body and parameter
+   definition literals use this encoding.
+2. **Parameter definitions cannot be cast expressions in `EXEC`.** Passing a
+   cast/chunked expression directly as the second `sp_executesql` argument is
+   invalid T-SQL (`EXECUTE` accepts variables/constants, not scalar
+   expressions). Fixed by generating a second collision-free
+   `NVARCHAR(MAX)` variable for parameter definitions, assigning it with the
+   max-typed literal expression, and passing the variable to
+   `sys.sp_executesql`. Wrapper shape is now three statements without
+   transferred parameters and five with them.
+3. **Malformed Analysis Model could fail instead of reject.** Duplicate or
+   null parameter names in `Analysis.Parameters` could trigger an internal
+   dictionary exception after diagnostics were recorded, returning `Failed`
+   instead of `Rejected`. Fixed with defensive indexing and rejection
+   short-circuiting between validation stages.
+4. **Order-dependent predicate-parent validation.** Predicate parent scope and
+   span-containment checks were skipped when a child predicate appeared before
+   its parent in the model collection. Fixed with a complete second-pass
+   validation over all indexed predicates.
+5. **Type-metadata snippet correspondence hardening.** A model `DataType`
+   string containing trailing SQL could parse as the same type in the snippet
+   checker and be accepted. The snippet validator now also requires the exact
+   expected procedure-body shape, so extra SQL text fails correspondence.
+6. **Output validation independence.** Output validation now additionally
+   verifies: max-typed literal expressions (including `CAST(... AS
+   NVARCHAR(MAX))` decode support), parameter-definition variable declaration
+   and assignment, request body-span vs complete body slice, structure-plan
+   offset/slice identity, source-mapping bounds and slice correspondence,
+   parameter-plan order/type/`OUTPUT`/metadata against the AST-scanned
+   procedure parameters, and collision-free generated variable names.
+7. **Deterministic diagnostic ordering.** Temporary-table external-reference
+   and missing-parameter-plan failure diagnostics are now emitted in stable
+   sorted order rather than hash-set iteration order.
+
+### Guarantees and boundaries
+
+- **String construction/truncation:** body and definitions decoded from the
+  generated AST equal their planned source text byte-for-byte; every chunk is
+  a valid national literal with `'` doubled; chunks are at most 4000 UTF-16
+  code units with surrogate-pair boundary backoff; CRLF/LF, comments,
+  whitespace, quotes, and Unicode content are preserved; only
+  generator-emitted constant text is concatenated, never parameter values.
+- **Parameter transfer:** only referenced scalar procedure parameters are
+  declared/bound in AST declaration order with source spelling, canonical
+  validated types (length/MAX/precision/scale), and `OUTPUT` on both
+  definition and `@p = @p OUTPUT` binding. Unused parameters are omitted;
+  locals/table variables/local cursors remain in the batch; TVP/`READONLY`,
+  cursor, and non-`sysname` UDT parameters fail closed; closure failures and
+  collisions fail closed.
+- **AST scanner/eligibility:** Section 8A hard gates remain unchanged and
+  fail closed; unclassified statements gate; warnings only cover preserved
+  whole-body/opaque/partial constructs; `RequiresManualReview`/`Rejected`
+  never return SQL.
+- **Source preservation/mapping:** original source remains canonical;
+  header/body/suffix are exact slices; partial-body extraction cannot reach
+  assembly; mappings cover header, wrapper, embedded body expression, and
+  non-empty suffix; mappings remain valid with chunking.
+- **Output validation boundary:** successful reparse and structural checks are
+  syntax/structure/preservation verification only, not semantic or SQL Server
+  execution proof. No database was accessed and no SQL was executed.
+
+### Remaining limitations (unchanged or documented)
+
+- SQL Server runtime compatibility, permissions/ownership chaining,
+  creation-time `ANSI_NULLS`/`QUOTED_IDENTIFIER` deployment establishment,
+  error/transaction boundaries, compile-time resolution, and query-plan
+  behavior remain caller/deployment responsibilities and are not proven.
+- Nested `EXEC`/dynamic SQL text remains opaque; case-sensitive collation
+  behavior is not modeled; Mode B/C, `RETURN` lowering, partial-body
+  generation, and the C# Code Generator remain unimplemented.
+- Shared Analysis Model gaps remain as documented in Section 12 and the
+  analysis contract; none blocks preservation-only Mode A because closure and
+  scope gates are verified generator-side.

@@ -165,6 +165,14 @@ namespace GenerateDynamicSql.Generation.DynamicSql
                 return false;
             }
 
+            if (procedure.StatementList?.Statements.Count != 1 ||
+                procedure.StatementList.Statements[0] is not BeginEndBlockStatement block ||
+                block.StatementList?.Statements.Count != 1 ||
+                block.StatementList.Statements[0] is not ReturnStatement)
+            {
+                return false;
+            }
+
             dataType = parameter.DataType;
             return dataType != null;
         }

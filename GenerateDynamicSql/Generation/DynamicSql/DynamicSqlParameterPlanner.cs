@@ -46,6 +46,8 @@ namespace GenerateDynamicSql.Generation.DynamicSql
     {
         public required string SqlVariableName { get; init; }
 
+        public string? ParametersVariableName { get; init; }
+
         public required IReadOnlyList<DynamicSqlParameterPlanEntry> Parameters { get; init; }
 
         public required string DefinitionsText { get; init; }
@@ -167,13 +169,32 @@ namespace GenerateDynamicSql.Generation.DynamicSql
                 });
             }
 
-            var sqlVariableName = AllocateSqlVariableName(
+            var reservedGeneratedNames = new HashSet<string>(
+                StringComparer.OrdinalIgnoreCase);
+            var sqlVariableName = AllocateGeneratedVariableName(
                 request.Options.GeneratedVariablePrefix,
+                "Sql",
                 scan,
+                reservedGeneratedNames,
                 diagnostics);
 
             if (sqlVariableName == null)
                 return null;
+
+            string? parametersVariableName = null;
+
+            if (entries.Count > 0)
+            {
+                parametersVariableName = AllocateGeneratedVariableName(
+                    request.Options.GeneratedVariablePrefix,
+                    "Params",
+                    scan,
+                    reservedGeneratedNames,
+                    diagnostics);
+
+                if (parametersVariableName == null)
+                    return null;
+            }
 
             var definitionsText = BuildDefinitions(entries, diagnostics);
 
@@ -191,6 +212,7 @@ namespace GenerateDynamicSql.Generation.DynamicSql
             return new DynamicSqlParameterPlan
             {
                 SqlVariableName = sqlVariableName,
+                ParametersVariableName = parametersVariableName,
                 Parameters = entries,
                 DefinitionsText = definitionsText,
                 BindingsText = bindingsText,
@@ -222,23 +244,29 @@ namespace GenerateDynamicSql.Generation.DynamicSql
                 StringComparison.Ordinal);
         }
 
-        private static string? AllocateSqlVariableName(
+        private static string? AllocateGeneratedVariableName(
             string prefix,
+            string roleSuffix,
             DynamicSqlScanResult scan,
+            ISet<string> reservedNames,
             ICollection<DynamicSqlGenerationDiagnostic> diagnostics)
         {
             for (var attempt = 0; attempt <= MaxNameAttempts; attempt++)
             {
                 var candidate = attempt == 0
-                    ? prefix + "Sql"
-                    : prefix + "Sql" + attempt.ToString(CultureInfo.InvariantCulture);
+                    ? prefix + roleSuffix
+                    : prefix + roleSuffix + attempt.ToString(CultureInfo.InvariantCulture);
 
                 if (!DynamicSqlSourceCorrespondence.IsValidSqlVariableName(candidate))
                     continue;
 
-                if (scan.AllDiscoveredNames.Contains(candidate))
+                if (scan.AllDiscoveredNames.Contains(candidate) ||
+                    reservedNames.Contains(candidate))
+                {
                     continue;
+                }
 
+                reservedNames.Add(candidate);
                 return candidate;
             }
 
@@ -246,7 +274,8 @@ namespace GenerateDynamicSql.Generation.DynamicSql
                 DynamicSqlDiagnosticCodes.GeneratedNameCollision,
                 $"Unable to allocate a collision-free generated dynamic SQL variable name using prefix '{prefix}'.",
                 kind: DynamicSqlDiagnosticKind.ParameterSafety,
-                constructName: "GeneratedVariableName"));
+                constructName: "GeneratedVariableName",
+                parameterName: roleSuffix));
             return null;
         }
 

@@ -449,3 +449,38 @@ One entry per analyzed UPDATE/DELETE:
 
 When implementing either generator, keep this contract and
 `Docs/Ai/JOIN_USAGE_ANALYSIS.md` in sync with any model or behavior changes.
+
+## 11. Generator Compatibility Notes (2026-12-20 Hardening Review)
+
+- The Phase 1 Dynamic SQL Generator hardening review made **no changes** to
+  `Models/Join/`, `Models/Results/Join/`, `Analysis/Join/`, or `Pipelines/`.
+  The shared Analysis Model remains the single reusable contract; the Dynamic
+  SQL Generator consumes `SqlJoinUsageAnalysisResult` read-only, adds no
+  Dynamic SQL-specific state to shared model instances, and requires no
+  Dynamic SQL-only fields from the model. Its full-source AST scope/closure
+  scan is generator-side verification only and does not populate or redefine
+  shared model semantics.
+- **Future C# Code Generator readiness (classification):**
+  - *Already supported:* procedure/parameter declarations and scalar type
+    metadata (length/`MAX`, precision/scale, default text, `OUTPUT`,
+    nullability); query scopes/relationships; tables/aliases/source kinds;
+    JOIN usage flags; predicate trees/fragments with referenced columns and
+    parameters; DML metadata; analysis status/confidence; source offsets for
+    scopes, predicates, fragments, and parameter usages.
+  - *Missing but essential before general C# implementation:* result-set /
+    column schema metadata (names, types, nullability) for typed result
+    mapping; explicit procedure-parameter declaration order/offsets; complete
+    parameter usage and statement/control-flow inventory beyond analyzed
+    query/DML clauses; `RETURN`/return-value metadata; and TVP
+    `READONLY`/table-type and cursor `VARYING`/type-kind flags for signature
+    mapping (currently fail-closed in the Dynamic SQL path).
+  - *Missing but safely postponable for an initial fail-closed C# generator:*
+    full MERGE/INSERT target/column and `OUTPUT`-clause modeling, CTE/UNION
+    lineage, main-model temporary-table/transaction/cursor/error inventories,
+    module `ANSI_NULLS`/`QUOTED_IDENTIFIER` metadata, and collation details.
+  - *Generator-specific (must not be added to the shared model):* C#
+    type/nullability mapping, class/method/ADO.NET/formatting concerns; and
+    Dynamic SQL wrapper/literal/`sp_executesql` binding mechanics or
+    Dynamic SQL-specific eligibility, options, diagnostics, and result models.
+- No C# generation implementation, shared generation framework, or analyzer
+  contract change was introduced by the hardening review.

@@ -632,7 +632,9 @@ namespace GenerateDynamicSql.Generation.DynamicSql
 
             private void ValidateTemporaryTableScopes()
             {
-                foreach (var name in _tempTableReferences)
+                foreach (var name in _tempTableReferences
+                             .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+                             .ThenBy(n => n, StringComparer.Ordinal))
                 {
                     if (string.Equals(name, "#", StringComparison.Ordinal) ||
                         name.StartsWith("##", StringComparison.Ordinal))

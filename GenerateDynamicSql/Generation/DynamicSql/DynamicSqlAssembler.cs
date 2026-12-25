@@ -19,6 +19,10 @@ namespace GenerateDynamicSql.Generation.DynamicSql
 
         public required int BodyLiteralLength { get; init; }
 
+        public required int DefinitionsLiteralStartOffset { get; init; }
+
+        public required int DefinitionsLiteralLength { get; init; }
+
         public required int SuffixStartOffset { get; init; }
 
         public required string BodyLiteralExpression { get; init; }
@@ -31,9 +35,9 @@ namespace GenerateDynamicSql.Generation.DynamicSql
     /// <summary>
     /// Deterministically assembles the final script from validated preserved
     /// header/body/suffix slices and a fresh trusted wrapper. Only the body
-    /// region is replaced; the body text itself is transported as escaped
-    /// national string literal(s) whose decoded value is exactly the original
-    /// body slice.
+    /// region is replaced; the body text itself is transported as an
+    /// escaped, max-typed national string literal expression whose decoded
+    /// value is exactly the original body slice.
     /// </summary>
     internal sealed class DynamicSqlAssembler
     {
@@ -46,12 +50,24 @@ namespace GenerateDynamicSql.Generation.DynamicSql
             DynamicSqlGenerationOptions options)
         {
             var sb = new StringBuilder();
+            var hasParameters = parameterPlan.Parameters.Count > 0;
 
             sb.Append(NewLine);
-            sb.Append("DECLARE ");
-            sb.Append(parameterPlan.SqlVariableName);
-            sb.Append(" NVARCHAR(MAX);");
+            AppendVariableDeclaration(sb, parameterPlan.SqlVariableName);
             sb.Append(NewLine);
+
+            if (hasParameters)
+            {
+                if (string.IsNullOrWhiteSpace(parameterPlan.ParametersVariableName))
+                {
+                    throw new InvalidOperationException(
+                        "A parameter plan with parameters must allocate a parameter-definitions variable name.");
+                }
+
+                AppendVariableDeclaration(sb, parameterPlan.ParametersVariableName!);
+                sb.Append(NewLine);
+            }
+
             sb.Append("SET ");
             sb.Append(parameterPlan.SqlVariableName);
             sb.Append(" = ");
@@ -68,24 +84,38 @@ namespace GenerateDynamicSql.Generation.DynamicSql
 
             sb.Append(';');
             sb.Append(NewLine);
-            sb.Append("EXEC sys.sp_executesql ");
-            sb.Append(parameterPlan.SqlVariableName);
 
+            var definitionsLiteralStartInWrapper = 0;
+            var definitionsLiteralLength = 0;
             var definitionsLiteralExpression = string.Empty;
 
-            if (parameterPlan.Parameters.Count > 0)
+            if (hasParameters)
             {
-                sb.Append(", ");
+                sb.Append("SET ");
+                sb.Append(parameterPlan.ParametersVariableName);
+                sb.Append(" = ");
 
-                var definitionsStart = sb.Length;
+                definitionsLiteralStartInWrapper = sb.Length;
                 AppendNationalLiteralExpression(
                     sb,
                     parameterPlan.DefinitionsText,
                     options.ChunkLargeSqlLiterals);
+                definitionsLiteralLength =
+                    sb.Length - definitionsLiteralStartInWrapper;
                 definitionsLiteralExpression = sb.ToString(
-                    definitionsStart,
-                    sb.Length - definitionsStart);
+                    definitionsLiteralStartInWrapper,
+                    definitionsLiteralLength);
+                sb.Append(';');
+                sb.Append(NewLine);
+            }
 
+            sb.Append("EXEC sys.sp_executesql ");
+            sb.Append(parameterPlan.SqlVariableName);
+
+            if (hasParameters)
+            {
+                sb.Append(", ");
+                sb.Append(parameterPlan.ParametersVariableName);
                 sb.Append(", ");
                 sb.Append(parameterPlan.BindingsText);
             }
@@ -155,12 +185,24 @@ namespace GenerateDynamicSql.Generation.DynamicSql
                     structurePlan.Header.Length + bodyLiteralStartInWrapper,
                 BodyLiteralLength =
                     bodyLiteralEndInWrapper - bodyLiteralStartInWrapper,
+                DefinitionsLiteralStartOffset =
+                    structurePlan.Header.Length + definitionsLiteralStartInWrapper,
+                DefinitionsLiteralLength = definitionsLiteralLength,
                 SuffixStartOffset =
                     structurePlan.Header.Length + wrapperText.Length,
                 BodyLiteralExpression = bodyLiteralExpression,
                 DefinitionsLiteralExpression = definitionsLiteralExpression,
                 SourceMappings = mappings
             };
+        }
+
+        private static void AppendVariableDeclaration(
+            StringBuilder sb,
+            string variableName)
+        {
+            sb.Append("DECLARE ");
+            sb.Append(variableName);
+            sb.Append(" NVARCHAR(MAX);");
         }
 
         internal static void AppendNationalLiteralExpression(
@@ -171,7 +213,7 @@ namespace GenerateDynamicSql.Generation.DynamicSql
         {
             if (value.Length == 0)
             {
-                sb.Append("N''");
+                sb.Append("CAST(N'' AS NVARCHAR(MAX))");
                 return;
             }
 
@@ -198,7 +240,14 @@ namespace GenerateDynamicSql.Generation.DynamicSql
                 if (!first)
                     sb.Append(" + ");
 
-                sb.Append("N'");
+                // SQL Server derives the result type of a concatenation from
+                // its operands. Concatenating bounded non-MAX national
+                // literals produces a bounded nvarchar result that is capped at
+                // the non-LOB limit (4000 UTF-16 code units) and can truncate
+                // silently before assignment to an NVARCHAR(MAX) variable.
+                // Casting the first operand makes the entire left-associative
+                // concatenation expression NVARCHAR(MAX) throughout.
+                sb.Append(first ? "CAST(N'" : "N'");
                 for (var i = start; i < end; i++)
                 {
                     var c = value[i];
@@ -207,7 +256,7 @@ namespace GenerateDynamicSql.Generation.DynamicSql
                     else
                         sb.Append(c);
                 }
-                sb.Append('\'');
+                sb.Append(first ? "' AS NVARCHAR(MAX))" : "'");
 
                 first = false;
                 start = end;

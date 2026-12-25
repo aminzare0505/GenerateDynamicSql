@@ -53,6 +53,10 @@ namespace GenerateDynamicSql.Generation.DynamicSql
                     request,
                     structurePlan,
                     assembly,
+                    failures) ||
+                !ValidateSourceMappings(
+                    structurePlan,
+                    assembly,
                     failures))
             {
                 AddAll(diagnostics, failures);
@@ -94,12 +98,16 @@ namespace GenerateDynamicSql.Generation.DynamicSql
             }
 
             var statements = generatedProcedure.StatementList?.Statements;
+            var hasParameters = parameterPlan.Parameters.Count > 0;
+            var expectedStatementCount = hasParameters ? 5 : 3;
 
-            if (statements == null || statements.Count != 3)
+            if (statements == null || statements.Count != expectedStatementCount)
             {
                 failures.Add(CreateFailure(
                     DynamicSqlDiagnosticCodes.OutputStructuralFailure,
-                    "Generated procedure body must consist of exactly three wrapper statements: declaration, assignment, and sp_executesql execution.",
+                    hasParameters
+                        ? "Generated procedure body must consist of exactly five wrapper statements: two declarations, dynamic SQL assignment, parameter-definition assignment, and sp_executesql execution."
+                        : "Generated procedure body must consist of exactly three wrapper statements: declaration, assignment, and sp_executesql execution.",
                     "WrapperShape"));
                 AddAll(diagnostics, failures);
                 return false;
@@ -109,22 +117,64 @@ namespace GenerateDynamicSql.Generation.DynamicSql
 
             ValidateDeclaration(
                 statements[0],
-                parameterPlan,
+                parameterPlan.SqlVariableName,
                 scan,
-                failures);
-
-            ValidateAssignment(
-                statements[1],
-                parameterPlan,
-                structurePlan,
-                assembly,
                 failures,
-                out decodedBody);
+                "Declaration");
 
-            ValidateExecution(
-                statements[2],
-                parameterPlan,
-                failures);
+            if (!hasParameters)
+            {
+                ValidateAssignment(
+                    statements[1],
+                    parameterPlan,
+                    structurePlan,
+                    assembly,
+                    failures,
+                    out decodedBody);
+
+                ValidateExecution(
+                    statements[2],
+                    parameterPlan,
+                    failures);
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(parameterPlan.ParametersVariableName))
+                {
+                    failures.Add(CreateFailure(
+                        DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                        "The parameter plan with parameters has no generated parameter-definitions variable name.",
+                        "ParameterDefinitionsDeclaration"));
+                }
+                else
+                {
+                    ValidateDeclaration(
+                        statements[1],
+                        parameterPlan.ParametersVariableName!,
+                        scan,
+                        failures,
+                        "ParameterDefinitionsDeclaration");
+                }
+
+                ValidateAssignment(
+                    statements[2],
+                    parameterPlan,
+                    structurePlan,
+                    assembly,
+                    failures,
+                    out decodedBody);
+
+                ValidateParametersAssignment(
+                    statements[3],
+                    parameterPlan,
+                    assembly,
+                    failures);
+
+                ValidateExecution(
+                    statements[4],
+                    parameterPlan,
+                    failures);
+            }
 
             ValidateParameterPlanInvariants(
                 parameterPlan,
@@ -156,18 +206,62 @@ namespace GenerateDynamicSql.Generation.DynamicSql
             DynamicSqlAssemblyResult assembly,
             ICollection<DynamicSqlGenerationDiagnostic> failures)
         {
-            if (!string.Equals(
+            var script = structurePlan.OriginalScript;
+            var bodyStart = structurePlan.BodyStartOffset;
+            var bodyLength = structurePlan.BodyLength;
+
+            if (script == null ||
+                bodyStart < 0 ||
+                bodyLength <= 0 ||
+                bodyStart > script.Length ||
+                bodyLength > script.Length - bodyStart ||
+                structurePlan.HeaderLength != structurePlan.Header.Length ||
+                structurePlan.BodyLength != structurePlan.Body.Length ||
+                structurePlan.SuffixStartOffset != bodyStart + bodyLength ||
+                structurePlan.SuffixLength != structurePlan.Suffix.Length ||
+                !string.Equals(
+                    structurePlan.Header,
+                    script[..bodyStart],
+                    StringComparison.Ordinal) ||
+                !string.Equals(
+                    structurePlan.Body,
+                    script.Substring(bodyStart, bodyLength),
+                    StringComparison.Ordinal) ||
+                !string.Equals(
+                    structurePlan.Suffix,
+                    script[(bodyStart + bodyLength)..],
+                    StringComparison.Ordinal) ||
+                !string.Equals(
                     structurePlan.Header + structurePlan.Body + structurePlan.Suffix,
                     request.OriginalScript,
                     StringComparison.Ordinal) ||
                 !string.Equals(
                     structurePlan.Header + structurePlan.Body + structurePlan.Suffix,
-                    structurePlan.OriginalScript,
+                    script,
                     StringComparison.Ordinal))
             {
                 failures.Add(CreateFailure(
                     DynamicSqlDiagnosticCodes.OutputStructuralFailure,
-                    "Structure plan slices do not reproduce OriginalScript byte-for-byte.",
+                    "Structure plan slices and offsets do not reproduce OriginalScript byte-for-byte.",
+                    "SourceSlices"));
+                return false;
+            }
+
+            var requested = request.Procedure;
+            var original = request.OriginalScript;
+
+            if (requested == null ||
+                original == null ||
+                requested.BodyStartOffset != bodyStart ||
+                requested.BodyLength != bodyLength ||
+                !string.Equals(
+                    original.Substring(bodyStart, bodyLength),
+                    structurePlan.Body,
+                    StringComparison.Ordinal))
+            {
+                failures.Add(CreateFailure(
+                    DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                    "Request body span does not correspond to the complete preserved procedure body.",
                     "SourceSlices"));
                 return false;
             }
@@ -178,7 +272,8 @@ namespace GenerateDynamicSql.Generation.DynamicSql
                 assembly.WrapperText.Length +
                 structurePlan.Suffix.Length;
 
-            if (generated.Length != expectedLength ||
+            if (generated == null ||
+                generated.Length != expectedLength ||
                 !generated.StartsWith(structurePlan.Header, StringComparison.Ordinal) ||
                 string.CompareOrdinal(
                     generated,
@@ -198,11 +293,205 @@ namespace GenerateDynamicSql.Generation.DynamicSql
             return true;
         }
 
+        private static bool ValidateSourceMappings(
+            DynamicSqlStructurePlan structurePlan,
+            DynamicSqlAssemblyResult assembly,
+            ICollection<DynamicSqlGenerationDiagnostic> failures)
+        {
+            var mappings = assembly.SourceMappings;
+
+            if (mappings == null)
+            {
+                failures.Add(CreateFailure(
+                    DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                    "Source mappings collection must not be null.",
+                    "SourceMappings"));
+                return false;
+            }
+
+            if (mappings.Count == 0)
+                return true;
+
+            var generated = assembly.GeneratedSql;
+            var script = structurePlan.OriginalScript;
+
+            if (generated == null || script == null)
+            {
+                failures.Add(CreateFailure(
+                    DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                    "Source mappings cannot be validated without generated and original script text.",
+                    "SourceMappings"));
+                return false;
+            }
+
+            foreach (var mapping in mappings)
+            {
+                if (mapping == null ||
+                    mapping.GeneratedStartOffset < 0 ||
+                    mapping.GeneratedLength < 0 ||
+                    mapping.GeneratedStartOffset > generated.Length ||
+                    mapping.GeneratedLength > generated.Length - mapping.GeneratedStartOffset ||
+                    (mapping.OriginalStartOffset.HasValue != mapping.OriginalLength.HasValue))
+                {
+                    failures.Add(CreateFailure(
+                        DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                        "A source mapping has invalid bounds or an incomplete original span.",
+                        "SourceMappings"));
+                    return false;
+                }
+
+                if (mapping.OriginalStartOffset.HasValue &&
+                    (!mapping.OriginalLength.HasValue ||
+                     mapping.OriginalStartOffset.Value < 0 ||
+                     mapping.OriginalLength.Value < 0 ||
+                     mapping.OriginalStartOffset.Value > script.Length ||
+                     mapping.OriginalLength.Value >
+                     script.Length - mapping.OriginalStartOffset.Value))
+                {
+                    failures.Add(CreateFailure(
+                        DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                        "A source mapping original span lies outside OriginalScript.",
+                        "SourceMappings"));
+                    return false;
+                }
+            }
+
+            var headers = mappings
+                .Where(m => m != null && m.Kind == DynamicSqlSourceMappingKind.PreservedHeader)
+                .ToList();
+            var wrappers = mappings
+                .Where(m => m != null && m.Kind == DynamicSqlSourceMappingKind.GeneratedWrapper)
+                .ToList();
+            var bodies = mappings
+                .Where(m => m != null && m.Kind == DynamicSqlSourceMappingKind.PreservedBodyEmbedded)
+                .ToList();
+            var suffixes = mappings
+                .Where(m => m != null && m.Kind == DynamicSqlSourceMappingKind.PreservedSuffix)
+                .ToList();
+
+            var expectedMappingCount = structurePlan.Suffix.Length > 0 ? 4 : 3;
+
+            if (mappings.Count != expectedMappingCount ||
+                headers.Count != 1 ||
+                wrappers.Count != 1 ||
+                bodies.Count != 1 ||
+                suffixes.Count != (structurePlan.Suffix.Length > 0 ? 1 : 0))
+            {
+                failures.Add(CreateFailure(
+                    DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                    "Source mappings do not contain exactly the expected preserved and generated regions.",
+                    "SourceMappings"));
+                return false;
+            }
+
+            var header = headers[0];
+
+            if (!header.OriginalStartOffset.HasValue ||
+                !header.OriginalLength.HasValue ||
+                header.OriginalStartOffset.Value != 0 ||
+                header.OriginalLength.Value != structurePlan.Header.Length ||
+                header.GeneratedStartOffset != 0 ||
+                header.GeneratedLength != structurePlan.Header.Length ||
+                !string.Equals(
+                    generated.Substring(header.GeneratedStartOffset, header.GeneratedLength),
+                    structurePlan.Header,
+                    StringComparison.Ordinal) ||
+                !string.Equals(
+                    script.Substring(
+                        header.OriginalStartOffset.Value,
+                        header.OriginalLength.Value),
+                    structurePlan.Header,
+                    StringComparison.Ordinal))
+            {
+                failures.Add(CreateFailure(
+                    DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                    "PreservedHeader source mapping does not correspond to the preserved header slice.",
+                    "SourceMappings"));
+                return false;
+            }
+
+            var wrapper = wrappers[0];
+
+            if (wrapper.OriginalStartOffset != null ||
+                wrapper.OriginalLength != null ||
+                wrapper.GeneratedStartOffset != structurePlan.Header.Length ||
+                wrapper.GeneratedLength != assembly.WrapperText.Length ||
+                !string.Equals(
+                    generated.Substring(wrapper.GeneratedStartOffset, wrapper.GeneratedLength),
+                    assembly.WrapperText,
+                    StringComparison.Ordinal))
+            {
+                failures.Add(CreateFailure(
+                    DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                    "GeneratedWrapper source mapping does not correspond to the generated wrapper slice.",
+                    "SourceMappings"));
+                return false;
+            }
+
+            var body = bodies[0];
+
+            if (!body.OriginalStartOffset.HasValue ||
+                !body.OriginalLength.HasValue ||
+                body.OriginalStartOffset.Value != structurePlan.BodyStartOffset ||
+                body.OriginalLength.Value != structurePlan.BodyLength ||
+                body.GeneratedStartOffset != assembly.BodyLiteralStartOffset ||
+                body.GeneratedLength != assembly.BodyLiteralLength ||
+                !string.Equals(
+                    generated.Substring(body.GeneratedStartOffset, body.GeneratedLength),
+                    assembly.BodyLiteralExpression,
+                    StringComparison.Ordinal) ||
+                !string.Equals(
+                    script.Substring(
+                        body.OriginalStartOffset.Value,
+                        body.OriginalLength.Value),
+                    structurePlan.Body,
+                    StringComparison.Ordinal))
+            {
+                failures.Add(CreateFailure(
+                    DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                    "PreservedBodyEmbedded source mapping does not correspond to the original body and generated literal expression.",
+                    "SourceMappings"));
+                return false;
+            }
+
+            if (structurePlan.Suffix.Length > 0)
+            {
+                var suffix = suffixes[0];
+
+                if (!suffix.OriginalStartOffset.HasValue ||
+                    !suffix.OriginalLength.HasValue ||
+                    suffix.OriginalStartOffset.Value != structurePlan.SuffixStartOffset ||
+                    suffix.OriginalLength.Value != structurePlan.SuffixLength ||
+                    suffix.GeneratedStartOffset != assembly.SuffixStartOffset ||
+                    suffix.GeneratedLength != structurePlan.Suffix.Length ||
+                    !string.Equals(
+                        generated.Substring(suffix.GeneratedStartOffset, suffix.GeneratedLength),
+                        structurePlan.Suffix,
+                        StringComparison.Ordinal) ||
+                    !string.Equals(
+                        script.Substring(
+                            suffix.OriginalStartOffset.Value,
+                            suffix.OriginalLength.Value),
+                        structurePlan.Suffix,
+                        StringComparison.Ordinal))
+                {
+                    failures.Add(CreateFailure(
+                        DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                        "PreservedSuffix source mapping does not correspond to the preserved suffix slice.",
+                        "SourceMappings"));
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         private static void ValidateDeclaration(
             TSqlStatement statement,
-            DynamicSqlParameterPlan parameterPlan,
+            string expectedName,
             DynamicSqlScanResult scan,
-            ICollection<DynamicSqlGenerationDiagnostic> failures)
+            ICollection<DynamicSqlGenerationDiagnostic> failures,
+            string constructName)
         {
             if (statement is not DeclareVariableStatement declaration ||
                 declaration.Declarations == null ||
@@ -210,8 +499,8 @@ namespace GenerateDynamicSql.Generation.DynamicSql
             {
                 failures.Add(CreateFailure(
                     DynamicSqlDiagnosticCodes.OutputStructuralFailure,
-                    "The first wrapper statement must declare exactly one dynamic SQL variable.",
-                    "Declaration"));
+                    "Each wrapper declaration statement must declare exactly one NVARCHAR(MAX) variable.",
+                    constructName));
                 return;
             }
 
@@ -219,13 +508,13 @@ namespace GenerateDynamicSql.Generation.DynamicSql
 
             if (!string.Equals(
                     element.VariableName?.Value,
-                    parameterPlan.SqlVariableName,
+                    expectedName,
                     StringComparison.Ordinal))
             {
                 failures.Add(CreateFailure(
                     DynamicSqlDiagnosticCodes.OutputStructuralFailure,
-                    $"The wrapper declares '{element.VariableName?.Value ?? "<none>"}' instead of the planned '{parameterPlan.SqlVariableName}'.",
-                    "Declaration"));
+                    $"The wrapper declares '{element.VariableName?.Value ?? "<none>"}' instead of the planned '{expectedName}'.",
+                    constructName));
             }
 
             if (element.DataType is not SqlDataTypeReference sqlType ||
@@ -234,16 +523,16 @@ namespace GenerateDynamicSql.Generation.DynamicSql
             {
                 failures.Add(CreateFailure(
                     DynamicSqlDiagnosticCodes.OutputStructuralFailure,
-                    "The generated dynamic SQL variable must be declared as NVARCHAR(MAX) with no initializer.",
-                    "Declaration"));
+                    "Generated wrapper variables must be declared as NVARCHAR(MAX) with no initializer.",
+                    constructName));
             }
 
-            if (scan.AllDiscoveredNames.Contains(parameterPlan.SqlVariableName))
+            if (scan.AllDiscoveredNames.Contains(expectedName))
             {
                 failures.Add(CreateFailure(
                     DynamicSqlDiagnosticCodes.OutputStructuralFailure,
-                    $"Generated dynamic SQL variable '{parameterPlan.SqlVariableName}' collides with a source parameter/variable/identifier name.",
-                    "Declaration"));
+                    $"Generated variable '{expectedName}' collides with a source parameter/variable/identifier name.",
+                    constructName));
             }
         }
 
@@ -287,7 +576,7 @@ namespace GenerateDynamicSql.Generation.DynamicSql
             {
                 failures.Add(CreateFailure(
                     DynamicSqlDiagnosticCodes.OutputStructuralFailure,
-                    "The dynamic SQL assignment is not composed exclusively of adjacent national string literals joined by '+'.",
+                    "The dynamic SQL assignment is not a max-typed national string literal expression composed only of national literals/NVARCHAR(MAX) casts joined by '+'.",
                     "Assignment"));
                 return;
             }
@@ -304,6 +593,59 @@ namespace GenerateDynamicSql.Generation.DynamicSql
             decodedBody = decoded;
         }
 
+        private static void ValidateParametersAssignment(
+            TSqlStatement statement,
+            DynamicSqlParameterPlan parameterPlan,
+            DynamicSqlAssemblyResult assembly,
+            ICollection<DynamicSqlGenerationDiagnostic> failures)
+        {
+            if (statement is not SetVariableStatement assignment ||
+                assignment.CursorDefinition != null ||
+                assignment.Expression == null ||
+                !string.Equals(
+                    assignment.Variable?.Name,
+                    parameterPlan.ParametersVariableName,
+                    StringComparison.Ordinal))
+            {
+                failures.Add(CreateFailure(
+                    DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                    "The parameter-definitions wrapper statement must assign the generated parameter-definitions variable from a constant national literal expression.",
+                    "ParameterDefinitionsAssignment"));
+                return;
+            }
+
+            if (assignment.Expression.StartOffset !=
+                    assembly.DefinitionsLiteralStartOffset ||
+                assignment.Expression.FragmentLength !=
+                    assembly.DefinitionsLiteralLength)
+            {
+                failures.Add(CreateFailure(
+                    DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                    "The parameter-definitions assignment expression span does not match the planned embedded definitions literal region.",
+                    "ParameterDefinitionsAssignment"));
+            }
+
+            if (!TryDecodeNationalLiteralExpression(
+                    assignment.Expression,
+                    out var decodedDefinitions) ||
+                !string.Equals(
+                    decodedDefinitions,
+                    parameterPlan.DefinitionsText,
+                    StringComparison.Ordinal))
+            {
+                failures.Add(CreateFailure(
+                    DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                    "Decoded sp_executesql parameter definitions do not equal the planned definitions text byte-for-byte.",
+                    "ParameterDefinitionsAssignment"));
+                return;
+            }
+
+            ValidateDefinitionsText(
+                decodedDefinitions,
+                parameterPlan,
+                failures);
+        }
+
         private static void ValidateExecution(
             TSqlStatement statement,
             DynamicSqlParameterPlan parameterPlan,
@@ -314,7 +656,7 @@ namespace GenerateDynamicSql.Generation.DynamicSql
             {
                 failures.Add(CreateFailure(
                     DynamicSqlDiagnosticCodes.OutputStructuralFailure,
-                    "The third wrapper statement must be a single sys.sp_executesql EXECUTE statement.",
+                    "The final wrapper statement must be a single sys.sp_executesql EXECUTE statement.",
                     "Execution"));
                 return;
             }
@@ -386,24 +728,27 @@ namespace GenerateDynamicSql.Generation.DynamicSql
 
             if (definitionsArgument.Variable != null ||
                 definitionsArgument.IsOutput ||
-                definitionsArgument.ParameterValue == null ||
-                !TryDecodeNationalLiteralExpression(
-                    definitionsArgument.ParameterValue,
-                    out var definitionsText) ||
+                definitionsArgument.ParameterValue is not VariableReference definitionsReference ||
+                string.IsNullOrWhiteSpace(parameterPlan.ParametersVariableName) ||
                 !string.Equals(
-                    definitionsText,
-                    parameterPlan.DefinitionsText,
+                    definitionsReference.Name,
+                    parameterPlan.ParametersVariableName,
                     StringComparison.Ordinal))
             {
                 failures.Add(CreateFailure(
                     DynamicSqlDiagnosticCodes.OutputStructuralFailure,
-                    "The second sp_executesql argument must be a constant national literal exactly equal to the planned parameter definitions text.",
+                    "The second sp_executesql argument must be the generated parameter-definitions variable.",
                     "Execution"));
                 return;
             }
 
-            if (!ValidateDefinitionsText(definitionsText, parameterPlan, failures))
+            if (!ValidateDefinitionsText(
+                    parameterPlan.DefinitionsText,
+                    parameterPlan,
+                    failures))
+            {
                 return;
+            }
 
             for (var i = 0; i < parameterPlan.Parameters.Count; i++)
             {
@@ -528,17 +873,86 @@ namespace GenerateDynamicSql.Generation.DynamicSql
                 }
             }
 
+            if (!DynamicSqlSourceCorrespondence.IsValidSqlVariableName(
+                    parameterPlan.SqlVariableName) ||
+                scan.AllDiscoveredNames.Contains(parameterPlan.SqlVariableName) ||
+                names.Contains(parameterPlan.SqlVariableName))
+            {
+                failures.Add(CreateFailure(
+                    DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                    $"Generated dynamic SQL variable name '{parameterPlan.SqlVariableName}' is invalid or collides with a source/parameter name.",
+                    "ParameterPlan"));
+                return;
+            }
+
+            if (parameterPlan.Parameters.Count > 0)
+            {
+                var parametersVariableName = parameterPlan.ParametersVariableName;
+
+                if (string.IsNullOrWhiteSpace(parametersVariableName) ||
+                    !DynamicSqlSourceCorrespondence.IsValidSqlVariableName(
+                        parametersVariableName) ||
+                    string.Equals(
+                        parametersVariableName,
+                        parameterPlan.SqlVariableName,
+                        StringComparison.OrdinalIgnoreCase) ||
+                    scan.AllDiscoveredNames.Contains(parametersVariableName) ||
+                    names.Contains(parametersVariableName))
+                {
+                    failures.Add(CreateFailure(
+                        DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                        "Generated parameter-definitions variable name is missing, invalid, or collides with another source/generated name.",
+                        "ParameterPlan"));
+                    return;
+                }
+            }
+            else if (parameterPlan.ParametersVariableName != null)
+            {
+                failures.Add(CreateFailure(
+                    DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                    "Parameter-definitions variable name must not be planned when no parameters are transferred.",
+                    "ParameterPlan"));
+                return;
+            }
+
             var referenced = new HashSet<string>(
                 scan.VariableReferences.Select(r => r.Name),
                 StringComparer.OrdinalIgnoreCase);
             var procedureParameterNames = new HashSet<string>(
                 scan.ProcedureParameters.Select(p => p.Name),
                 StringComparer.OrdinalIgnoreCase);
+            var scanParametersByName =
+                new Dictionary<string, DynamicSqlProcedureParameterScan>(
+                    StringComparer.OrdinalIgnoreCase);
+
+            foreach (var scanned in scan.ProcedureParameters)
+            {
+                if (!scanParametersByName.ContainsKey(scanned.Name))
+                    scanParametersByName[scanned.Name] = scanned;
+            }
+
+            var expectedPlanOrder = scan.ProcedureParameters
+                .Where(p => referenced.Contains(p.Name))
+                .Select(p => p.Name)
+                .ToList();
+
+            if (expectedPlanOrder.Count != parameterPlan.Parameters.Count ||
+                !expectedPlanOrder.SequenceEqual(
+                    parameterPlan.Parameters.Select(p => p.Name),
+                    StringComparer.Ordinal))
+            {
+                failures.Add(CreateFailure(
+                    DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                    "Generated sp_executesql parameter plan is not the referenced procedure parameters in original declaration order.",
+                    "ParameterPlan"));
+                return;
+            }
 
             foreach (var entry in parameterPlan.Parameters)
             {
                 if (!referenced.Contains(entry.Name) ||
-                    !procedureParameterNames.Contains(entry.Name))
+                    !procedureParameterNames.Contains(entry.Name) ||
+                    !scanParametersByName.TryGetValue(entry.Name, out var scanned))
                 {
                     failures.Add(CreateFailure(
                         DynamicSqlDiagnosticCodes.OutputStructuralFailure,
@@ -546,9 +960,28 @@ namespace GenerateDynamicSql.Generation.DynamicSql
                         "ParameterPlan"));
                     return;
                 }
+
+                if (!string.Equals(
+                        scanned.DataTypeText,
+                        entry.DataTypeText,
+                        StringComparison.Ordinal) ||
+                    scanned.IsOutput != entry.IsOutput ||
+                    scanned.Length != entry.Length ||
+                    scanned.IsMaxLength != entry.IsMaxLength ||
+                    scanned.Precision != entry.Precision ||
+                    scanned.Scale != entry.Scale)
+                {
+                    failures.Add(CreateFailure(
+                        DynamicSqlDiagnosticCodes.OutputStructuralFailure,
+                        $"Planned parameter '{entry.Name}' metadata does not match the validated source procedure parameter declaration.",
+                        "ParameterPlan"));
+                    return;
+                }
             }
 
-            foreach (var name in procedureParameterNames)
+            foreach (var name in procedureParameterNames
+                         .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+                         .ThenBy(n => n, StringComparer.Ordinal))
             {
                 if (referenced.Contains(name) && !names.Contains(name))
                 {
@@ -628,7 +1061,9 @@ namespace GenerateDynamicSql.Generation.DynamicSql
                 parameterPlan.Parameters.Select(p => p.Name),
                 StringComparer.OrdinalIgnoreCase);
 
-            foreach (var name in referenced)
+            foreach (var name in referenced
+                         .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+                         .ThenBy(n => n, StringComparer.Ordinal))
             {
                 if (planned.Contains(name))
                     continue;
@@ -657,7 +1092,21 @@ namespace GenerateDynamicSql.Generation.DynamicSql
             ScalarExpression? expression,
             out string decoded)
         {
-            if (TryDecode(expression, out var builder))
+            if (TryDecodeMaxTypedNationalLiteralExpression(expression, out decoded))
+            {
+                return true;
+            }
+
+            decoded = string.Empty;
+            return false;
+        }
+
+        private static bool TryDecodeMaxTypedNationalLiteralExpression(
+            ScalarExpression? expression,
+            out string decoded)
+        {
+            if (TryDecode(expression, out var builder, out var isMaxTyped) &&
+                isMaxTyped)
             {
                 decoded = builder.ToString();
                 return true;
@@ -669,9 +1118,11 @@ namespace GenerateDynamicSql.Generation.DynamicSql
 
         private static bool TryDecode(
             ScalarExpression? expression,
-            out System.Text.StringBuilder builder)
+            out System.Text.StringBuilder builder,
+            out bool isMaxTyped)
         {
             builder = new System.Text.StringBuilder();
+            isMaxTyped = false;
 
             if (expression is StringLiteral literal)
             {
@@ -682,13 +1133,27 @@ namespace GenerateDynamicSql.Generation.DynamicSql
                 return true;
             }
 
+            if (expression is CastCall castCall &&
+                castCall.Parameter is StringLiteral castLiteral &&
+                castLiteral.IsNational &&
+                castLiteral.Value != null &&
+                castCall.DataType is SqlDataTypeReference castType &&
+                IsNVarCharMaxType(castType))
+            {
+                builder.Append(castLiteral.Value);
+                isMaxTyped = true;
+                return true;
+            }
+
             if (expression is BinaryExpression binary &&
                 binary.BinaryExpressionType == BinaryExpressionType.Add &&
-                TryDecode(binary.FirstExpression, out var left) &&
-                TryDecode(binary.SecondExpression, out var right))
+                TryDecode(binary.FirstExpression, out var left, out var leftMax) &&
+                TryDecode(binary.SecondExpression, out var right, out var rightMax) &&
+                (leftMax || rightMax))
             {
                 builder.Append(left);
                 builder.Append(right);
+                isMaxTyped = true;
                 return true;
             }
 

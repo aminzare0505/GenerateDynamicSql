@@ -124,7 +124,7 @@ else
     `BEGIN...END` block is the single statement list entry, so the body slice
     includes `BEGIN` and `END`; the header slice ends before it. For a single
     statement body, the slice is that statement. A contiguous sub-span (partial
-    body) is rejected.
+    body) requires manual review (`DSG-GATE-019`) and no SQL is emitted.
   - `ExpectedSourceHash` is optional; when present it must match the SHA-256 hex
     hash of `OriginalScript`.
   - `AnsiNullsOn` and `QuotedIdentifierOn` are creation-time module settings
@@ -138,8 +138,11 @@ else
   - `ChunkLargeSqlLiterals` (default `true`): split long generated national
     literals into adjacent `N'...'` constants joined by `+` (maximum 4000
     UTF-16 code units per chunk, backing off one unit at a surrogate-pair
-    boundary). Only generator-emitted constant SQL text is joined; runtime
-    values are never concatenated.
+    boundary). The first operand is wrapped as
+    `CAST(N'...' AS NVARCHAR(MAX))` so the concatenation expression is
+    max-typed and cannot be silently truncated by non-MAX string-concatenation
+    rules. Only generator-emitted constant SQL text is joined; runtime values
+    are never concatenated.
   - `IncludeSourceMappings` (default `true`): populate `SourceMappings`.
   - `GeneratedVariablePrefix` (default `@__GDS_`): prefix for the generated
     dynamic-SQL variable; collision-checked against all scanned source names.
@@ -246,42 +249,61 @@ are declared and bound; unreferenced parameters are omitted. Transfer rules:
 - Nested `EXEC` named-argument targets (for example `@p = @id` where `@p` is
   the callee's parameter name) are not treated as outer variable references,
   but they are still included in the collision-name scan.
-- The generated SQL variable name uses `GeneratedVariablePrefix` and a
-  deterministic suffix search that skips every name discovered in the source;
-  exhaustion (beyond 1000 candidates) requires manual review.
+- Generated wrapper variable names (the dynamic SQL variable and, when
+  parameters are transferred, the parameter-definitions variable) use
+  `GeneratedVariablePrefix` and deterministic suffix searches that skip every
+  name discovered in the source and each other; exhaustion (beyond 1000
+  candidates) requires manual review.
+- Parameter definitions are transported through the generated
+  `NVARCHAR(MAX)` definitions variable using the same max-typed literal
+  expression as the body, not as a `CAST`/concatenation expression directly
+  inside `EXECUTE` (which accepts variables/constants, not scalar
+  expressions).
 - Runtime parameter values are never inspected, serialized, or concatenated.
 
 ## Body Preservation and Generated Wrapper
 
 Preserved header and suffix slices are copied byte-for-byte from
-`OriginalScript`. The body slice is transported as escaped national string
-literal(s): each `'` becomes `''`, characters are otherwise unchanged, and
-chunked literals are adjacent `N'...'` constants joined by `+`. Decoding the
-generated body literal expression reproduces the original body slice exactly,
-including whitespace, comments, line endings, and statement text.
+`OriginalScript`. The body slice is transported as a max-typed escaped
+national literal expression: each `'` becomes `''`, characters are otherwise
+unchanged, chunks are at most 4000 UTF-16 code units (backing off at a
+surrogate-pair boundary), the first literal is wrapped as
+`CAST(N'...' AS NVARCHAR(MAX))`, and additional chunks are adjacent `N'...'`
+constants joined by `+`. Casting the first operand makes the entire
+left-associative concatenation expression `NVARCHAR(MAX)`, preventing silent
+non-MAX concatenation truncation before assignment. Decoding the generated
+body literal expression reproduces the original body slice exactly, including
+whitespace, comments, line endings, quotes, and statement text.
 
-Generated layout (fixed `\r\n` line endings only inside generated wrapper text):
+Generated layout (fixed `\r\n` line endings only inside generated wrapper text;
+the definitions declaration/assignment appear only when procedure parameters
+are transferred):
 
 ```sql
 <original header>\r\n
 DECLARE @__GDS_Sql NVARCHAR(MAX);\r\n
-SET @__GDS_Sql = N'<escaped body, possibly chunked with " + ">';\r\n
-EXEC sys.sp_executesql @__GDS_Sql[, N'<definitions>', <bindings>];\r\n
+DECLARE @__GDS_Params NVARCHAR(MAX);\r\n          -- only with parameters
+SET @__GDS_Sql = CAST(N'<escaped body>' AS NVARCHAR(MAX))[ + N'<chunk>'];
+SET @__GDS_Params = CAST(N'<escaped definitions>' AS NVARCHAR(MAX))[ + N'<chunk>']; -- only with parameters
+EXEC sys.sp_executesql @__GDS_Sql[, @__GDS_Params, <bindings>];\r\n
 <original suffix>
 ```
 
 The `sys.sp_executesql` call has no definitions/binding arguments when no
 procedure parameters are referenced. Definitions/bindings preserve parameter
 names, types, lengths/MAX/precision/scale, and `OUTPUT` (binding form
-`@out = @out OUTPUT`). No SQL text is rewritten, optimized, reordered, or
-normalized in the body.
+`@out = @out OUTPUT`). The definitions text itself is moved through the
+generated `NVARCHAR(MAX)` variable because `EXECUTE` argument syntax does not
+accept `CAST`/concatenation expressions. No SQL text is rewritten, optimized,
+reordered, or normalized in the body.
 
 When `IncludeSourceMappings` is enabled, `SourceMappings` contains:
 
 - `PreservedHeader`: original header span to generated header span;
 - `GeneratedWrapper`: no original span to the generated wrapper span;
 - `PreservedBodyEmbedded`: original body span to the generated body literal
-  expression span (including `N'...'` and chunk `+` syntax);
+  expression span (including `CAST(N'...' AS NVARCHAR(MAX))`, chunks, and `+`
+  syntax);
 - `PreservedSuffix`: original suffix span to generated suffix span (only when
   the suffix is non-empty).
 
@@ -319,12 +341,26 @@ Before a successful result is returned, the generator verifies:
    including schema-object/permission requirements and generated-name collision
    checks.
 4. Output reparse with `TSql160Parser(initialQuotedIdentifiers: true)` and zero
-   errors; wrapper shape with one `sys.sp_executesql`; exactly one generated
-   `NVARCHAR(MAX)` declaration/assignment and direct execute; 1:1
-   declaration/binding name/type/`OUTPUT`/order agreement; uniqueness of names;
-   preserved header and suffix byte equality; decoded inner SQL byte-for-byte
-   equality with the original body; inner SQL reparse with zero errors; and a
-   fresh inner scope-sensitivity/closure scan with no blocking gate.
+   errors; wrapper shape (three statements without parameters, five with
+   parameters) with one direct `sys.sp_executesql`; generated declarations are
+   `NVARCHAR(MAX)` and collision-free; body and definitions literal expressions
+   are decodable from max-typed `CAST`/national literals only; 1:1
+   declaration/binding/plan/AST name/type/`OUTPUT`/order agreement; uniqueness
+   of names; preserved header/suffix and body/request span byte equality;
+   structure-plan offsets/slices and source mappings match the generated and
+   original regions; decoded inner SQL byte-for-byte equality with the original
+   body; inner SQL reparse with zero errors; and a fresh inner
+   scope-sensitivity/closure scan with no blocking gate.
+
+Phase 1 hardening review (2026-12-20) additionally guaranteed that long
+chunked literals cannot be silently truncated (max-typed `CAST` chain),
+parameter definitions use a valid `EXECUTE` variable argument, malformed
+Analysis Models reject deterministically instead of failing internally,
+predicate-parent validation is order-independent, malformed model type text
+with trailing SQL is rejected, and output validation independently checks
+offsets/slices, mappings, literal max-typing, and plan-vs-AST parameter
+metadata. The shared Analysis Model/Analyzer/legacy APIs were not changed; see
+Architecture Section 17 for details.
 
 Limitations and unverified behavior:
 

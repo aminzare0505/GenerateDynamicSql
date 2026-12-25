@@ -1,5 +1,148 @@
 # Changelog
 
+## 2026-12-21 — Product architecture documentation confirmed
+
+### Documentation added
+
+- Added `Docs/Ai/GENERATE_DYNAMIC_SQL_PRODUCT_ARCHITECTURE.md` documenting the
+  confirmed long-term product vision (SQL Engineering and Code Generation
+  Platform), capability status (implemented/partially implemented/planned/
+  deferred), Desktop/Web shared Core Engine platform strategy and Core Engine
+  independence constraints, logical layered architecture and dependency
+  direction (Presentation, Application Layer, Core Engine, Infrastructure),
+  development priority order, and the current-versus-planned boundary.
+- Documented SQL Generator requirements: stored procedures as the primary
+  priority with external-contract preservation and fail-closed behavior;
+  future standalone-query input/output that must not be wrapped in a stored
+  procedure unless explicitly requested; NULL-only optional predicate rules
+  (`0`, `false`, `''`, whitespace, and other non-NULL values must not cause
+  removal; no runtime value concatenation); JOIN/SELECT-column/structural
+  modification approval, mandatory dependency analysis, validation, and
+  preview/diff workflow; and the distinction between artifact generation,
+  deployment, and execution.
+- Documented Build Only and Build & Execute operating modes and that the
+  current Phase 1 repository is Build Only with no database connection or SQL
+  execution; the future SQL Execution Engine/execution provider and explicit
+  workflow are planned.
+- Documented future C# Code Generator requirements: reuse of the shared SQL
+  Parser/Analyzer/Analysis Model, SQL Server/file/directory input sources,
+  generated method/request/output models, SQL-to-C# type mapping, nullability/
+  defaults, OUTPUT/RETURN support, optional async, NULL-only dynamic query
+  construction, dependency-aware optional column selection, ADO.NET/Dapper
+  provider options, no Blazor/ASP.NET/UI coupling, and separate Build Only vs
+  Build & Execute options.
+- Documented shared Analysis Model current capabilities, known gaps classified
+  for future C# readiness, and separation among shared SQL analysis,
+  Dynamic SQL generator-specific, C# generator-specific, execution-provider-
+  specific, and UI/application-specific information.
+- Documented enterprise/deployment direction (self-hosted/on-premises,
+  hosted/cloud, configurable profiles, batch stored-procedure processing,
+  auditability/approval workflows), the phased product roadmap (Phase 0
+  documentation through Phase 7 enterprise), and possible future capabilities
+  (SQL Diff/change review, Dependency Graph, batch generation, Execution Plan
+  Analysis, Performance Benchmarking, Schema Change Detection, Regression
+  Comparison, CI/CD Integration) without expanding immediate scope.
+
+### Documentation updated
+
+- Updated `Docs/Ai/PROJECT_CONTEXT.md` with a concise reference to the product
+  architecture, confirmed platform/priority/execution decisions, NULL-only
+  optional-predicate/structural-modification rules, docs-index entry, working
+  guardrail, and product-gap reference while preserving current implementation
+  context.
+- Added a cross-reference note to
+  `Docs/Ai/DYNAMIC_SQL_GENERATOR_ARCHITECTURE.md` clarifying that product-level
+  vision/strategy/roadmap are in the new product architecture document and
+  that this document remains the technical design for the stored-procedure
+  Dynamic SQL Generator; future product Phase 2 optional-predicate work must
+  be reconciled with the deferred Mode B design before implementation.
+- No direct conflicts with existing technical decisions required changing
+  implementation requirements. Existing Phase 1 Mode A behavior, shared
+  analysis contract, legacy APIs, and documented history are preserved.
+
+### Scope confirmation
+
+- Documentation-only update: no application source code, public API, Analysis
+  Model, SQL Generator implementation, SQL Server connection/execution, or
+  test project/diagnostic runner files were created, modified, deleted, or
+  executed. No database or SQL execution was performed.
+
+## 2026-12-20 — Phase 1 Dynamic SQL Generator hardening and shared-model compatibility review
+
+### Verified defects fixed
+
+- **Chunked-literal truncation safety (critical):** `DynamicSqlAssembler`
+  emitted bounded non-MAX national literals joined by `+`
+  (`N'chunk1' + N'chunk2' ...`). SQL Server derives concatenation expression
+  types from operands, so the chain could be capped/truncated before
+  assignment to an `NVARCHAR(MAX)` variable. The first literal is now wrapped
+  as `CAST(N'...' AS NVARCHAR(MAX))`, making the left-associative expression
+  max-typed throughout; escaping, 4000-code-unit chunks, surrogate-pair
+  boundary backoff, CRLF/LF/comments/Unicode preservation, and exact decoded
+  body equality remain unchanged. Both body and parameter-definition literals
+  use this encoding.
+- **Parameter-definitions transport T-SQL validity:** passing a `CAST`
+  expression directly as the second `sp_executesql` argument is invalid
+  `EXECUTE` syntax. `DynamicSqlParameterPlanner`/`DynamicSqlAssembler` now
+  allocate a second collision-free generated `NVARCHAR(MAX)` variable for
+  parameter definitions, assign it with the max-typed literal expression, and
+  pass that variable to `sys.sp_executesql`. Wrapper shape is three statements
+  without transferred parameters and five with them.
+- **Malformed Analysis Model rejection:** duplicate or null parameter names in
+  `Analysis.Parameters` could throw during declaration correspondence and
+  return `Failed` (`DSG-FAIL-004`) instead of `Rejected`. `DynamicSqlAnalysisValidator`
+  now short-circuits between validation stages and builds declaration lookups
+  defensively, returning `Rejected` (`DSG-GATE-009`/model diagnostics).
+- **Predicate parent validation:** child-before-parent predicate collections
+  skipped scope/span parent checks. Predicate parent validation is now a
+  complete second pass independent of collection order.
+- **Type-metadata correspondence hardening:** `TryParseProcedureTypeSnippet`
+  now verifies the exact expected procedure-body shape so model type text with
+  trailing SQL cannot masquerade as a matching type.
+- **Output validation independence:** `DynamicSqlOutputValidator` now also
+  verifies max-typed literal decoding (`CAST` + national literals only),
+  definitions-variable declaration/assignment/text equality, request body span
+  vs complete body slice, structure-plan offsets/slices, source-mapping bounds
+  and slice correspondence, collision-free generated variable names, and
+  parameter plan name/order/type/metadata against AST-scanned procedure
+  parameters.
+- **Determinism:** temporary-table external-reference and missing-parameter
+  diagnostics are emitted in stable sorted order.
+
+### Preserved behavior / shared architecture
+
+- Preservation-only Mode A behavior, Section 8A hard gates, public contracts,
+  and legacy APIs are unchanged; no JOIN/predicate rewriting, optimization,
+  partial-body generation, Mode B/C, `RETURN` lowering, or C# generation was
+  added. No files under `Analysis/Join/`, `Models/Join/`,
+  `Models/Results/Join/`, `Pipelines/`, or legacy `Generation/`/`Parsing/`
+  were modified. The Analysis Model remains read-only for the Dynamic SQL
+  Generator and unchanged for the future C# Code Generator; C# readiness gaps
+  and priorities are documented in `DYNAMIC_SQL_GENERATOR_ARCHITECTURE.md`
+  Section 12.
+- Updated `DYNAMIC_SQL_GENERATOR_ARCHITECTURE.md` (hardened literal/grammar
+  design, validation checks, Section 17 hardening summary), 
+  `DYNAMIC_SQL_GENERATOR_USAGE.md` (layout, truncation guarantees, wrapper
+  shape, validation guarantees), and `PROJECT_CONTEXT.md`.
+
+### Verification
+
+- Build: 0 errors; only the two pre-existing `CS8602` warnings in legacy
+  `StoredProcedureDynamicSqlGenerator.cs` (lines 162 and 216); no new warnings.
+- Temporary external in-memory ScriptDom harness (outside the repository,
+  removed after verification; no SQL execution/database access) verified:
+  short/long chunked and unchunked bodies decoded byte-for-byte (including
+  quotes, CRLF/LF, comments, Unicode/surrogate pairs, and a surrogate pair
+  straddling the 4000-unit chunk boundary); `CAST` first operand; parameter
+  definitions >4000 units; OUTPUT/unused/max/decimal/sysname/xml/nullable
+  parameters; duplicate-malformed-model rejection; malformed type injection
+  rejection; local table variables/cursors not bound; unresolved variables;
+  nested `EXEC` named targets; collision-free generated names; TVP/UDT/cursor
+  parameter gates; reversed predicate ordering; and mappings/SourceMappings.
+- No repository test project/file or diagnostic runner was created, modified,
+  deleted, or executed. No SQL was executed against a database. Reparse and
+  structural validation are not claimed as SQL Server runtime compatibility.
+
 ## 2026-12-20 — Phase 1 Dynamic SQL Generator implementation (Mode A, preservation-only)
 
 ### Changes

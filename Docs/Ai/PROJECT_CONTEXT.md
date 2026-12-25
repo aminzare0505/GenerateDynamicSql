@@ -1,6 +1,6 @@
 # Project Context — GenerateDynamicSql
 
-Last updated: 2026-12-20
+Last updated: 2026-12-21
 
 ## What This Repository Is
 
@@ -17,9 +17,13 @@ implemented** stage:
   `sp_executesql` wrapping of a complete stored procedure) is implemented as
   `DynamicSqlGenerationPipeline` in `GenerateDynamicSql/Generation/DynamicSql/`
   with public contracts in `GenerateDynamicSql/Models/DynamicSql/` and
-  `GenerateDynamicSql/Models/Results/DynamicSql/`. Mode B (parameter-dependent
-  query construction), Mode C (optimization), and the **C# Code Generator**
-  are not implemented.
+  `GenerateDynamicSql/Models/Results/DynamicSql/`. A 2026-12-20 hardening
+  review fixed chunked-literal truncation safety (max-typed `CAST` expression;
+  parameter definitions transported via a generated `NVARCHAR(MAX)` variable),
+  malformed-model rejection robustness, order-independent predicate validation,
+  type-metadata correspondence hardening, and independent output validation of
+  slices/mappings/plans. Mode B (parameter-dependent query construction),
+  Mode C (optimization), and the **C# Code Generator** are not implemented.
 - The analysis model is the shared input contract for both generators; the
   Dynamic SQL Generator consumes `SqlJoinUsageAnalysisResult` read-only and
   never mutates it.
@@ -32,11 +36,62 @@ implemented** stage:
 - Section 8A requires a generator-side full-source AST scope/closure scan plus
   caller-supplied module `ANSI_NULLS`/`QUOTED_IDENTIFIER` metadata and explicit
   caller-permission/ownership-chaining verification; these are implemented in
-  the Phase 1 pipeline. No analyzer, analysis-model, or legacy generator code
-  was changed, and no SQL is executed or database accessed.
+  the Phase 1 pipeline. The hardening review likewise changed no analyzer,
+  shared analysis-model, or legacy generator code, and no SQL is executed or
+  database accessed. The shared Analysis Model remains read-only for the
+  Dynamic SQL Generator and unchanged for the future C# Code Generator;
+  C#-readiness gaps and priorities are documented in Architecture Section 12
+  and the analysis contract.
 
 The analyzer never executes SQL, never touches a database, and never removes or
 rewrites JOINs, predicates, or SQL fragments.
+
+## Product Architecture and Confirmed Direction (2026-12-21)
+
+The long-term product vision is a **SQL Engineering and Code Generation
+Platform**. Full product architecture, layer responsibilities, product rules,
+roadmap, and future capabilities are in
+`Docs/Ai/GENERATE_DYNAMIC_SQL_PRODUCT_ARCHITECTURE.md`; the existing
+Dynamic SQL Generator technical documents remain authoritative for the current
+Phase 1 implementation.
+
+Confirmed platform/priority/execution decisions:
+
+- **Platform:** Desktop and Web applications will share an independent Core
+  Engine (SQL Parser, Shared SQL Analysis Engine/Model, generators, validation,
+  diagnostics). The Core Engine must not depend on Desktop/Web UI,
+  Blazor/ASP.NET, database connections, or a specific execution provider.
+  Initial work stays in the existing project structure with logical boundaries
+  first; no premature multi-project split or shared generation framework.
+- **Development order:** (1) SQL Generator, (2) SQL Analysis Engine
+  improvements required by generators, (3) SQL Execution Engine, (4) C# Code
+  Generator, (5) Desktop/Web applications, (6) enterprise/commercial
+  capabilities. The C# generator must reuse the shared Parser/Analyzer/Analysis
+  Model rather than implementing separate SQL analysis.
+- **SQL Generator scope:** stored procedures are the primary input and
+  preservation of their external contract (name/schema, parameters/types/
+  defaults/`OUTPUT`, return-value contract, logic, supported result-set
+  behavior, procedure-level settings) is required, failing closed when a
+  construct cannot be safely preserved. Standalone queries are a future input
+  type and must remain standalone unless wrapping is explicitly requested.
+  Current Phase 1 remains preservation-only stored-procedure Mode A.
+- **Optional predicates (future rule):** only SQL `NULL` represents an empty
+  optional parameter; `0`, `false`, `''`, whitespace, and other non-`NULL`
+  values must not cause predicate removal. Only confidently identified optional
+  predicates may be omitted under a configured NULL-only policy, with Boolean
+  precedence/semantics preserved and runtime values parameterized. This is not
+  implemented in Phase 1; existing `CanBecomeOptional`/`CanMakePredicateOptional`
+  flags are review signals only.
+- **Structural changes:** JOIN removal, SELECT-column removal, and other
+  structural changes require explicit user approval plus dependency analysis,
+  validation, and fail-closed review when dependencies cannot be established.
+  Phase 1 performs no structural modifications.
+- **Build Only vs Build & Execute:** generation, deployment, and execution are
+  distinct operations. Generating SQL/C# must not automatically deploy or
+  execute. Current Phase 1 is Build Only (no DB connection/SQL execution);
+  SQL Execution Engine and explicit Build & Execute are planned for later
+  phases. Optional predicate implementation, C# generation, Desktop/Web UI,
+  and enterprise capabilities are likewise planned/deferred, not implemented.
 
 ## Repository Layout
 
@@ -147,6 +202,11 @@ generator-facing contract is `Docs/Ai/ANALYSIS_MODEL_CODE_GENERATION_CONTRACT.md
 - Preserve three-valued SQL logic, operator precedence, negation, and outer
   join semantics. Never treat optionality/unused flags as automatic removal
   permission. All runtime values in future generated SQL must be parameterized.
+  Future NULL-only optional predicate behavior (only SQL NULL is empty; 0,
+  false, '', and whitespace are valid non-NULL values) must follow the product
+  architecture and requires reconciliation with the deferred Mode B design
+  before implementation; JOIN/SELECT-column/structural removal requires
+  explicit user approval plus mandatory dependency analysis and validation.
 - Treat execution-scope semantics as mandatory eligibility gates for
   generation (Architecture Section 8A): whole-body `sp_executesql` wrapping is
   not universally semantics-preserving; known scope-induced semantic changes
@@ -169,6 +229,7 @@ generator-facing contract is `Docs/Ai/ANALYSIS_MODEL_CODE_GENERATION_CONTRACT.md
 | Document | Contents |
 | --- | --- |
 | `Docs/Ai/PROJECT_CONTEXT.md` | This orientation and working-context document. |
+| `Docs/Ai/GENERATE_DYNAMIC_SQL_PRODUCT_ARCHITECTURE.md` | Product vision, platform strategy (Desktop/Web shared Core Engine), development priority, layered architecture/dependency rules, SQL Generator requirements (stored procedures and future standalone queries), NULL-only optional predicate rules, JOIN/structural approval policy, Build Only vs Build & Execute, future C# Code Generator requirements, shared Analysis Model boundaries/gaps, enterprise strategy, product roadmap, and future capabilities. |
 | `Docs/Ai/JOIN_USAGE_ANALYSIS.md` | Detailed technical architecture, model semantics, supported constructs, limitations, performance notes. |
 | `Docs/Ai/JOIN_USAGE_ANALYSIS_GUIDE.md` | Operator/developer guide: invocation, field-by-field interpretation, examples, extension guide, troubleshooting. |
 | `Docs/Ai/ANALYSIS_MODEL_CODE_GENERATION_CONTRACT.md` | Ten-section readiness contract for future Dynamic SQL and C# generators. |
@@ -206,3 +267,9 @@ generator-facing contract is `Docs/Ai/ANALYSIS_MODEL_CODE_GENERATION_CONTRACT.md
   metadata/preconditions, not just the model. Reparse is syntactic/structural
   validation only; SQL Server execution compatibility is not claimed or
   executed-verified.
+- Product capabilities beyond the current library and Phase 1 generator —
+  standalone-query generation, optional predicate generation implementation,
+  SQL Execution Engine/deployment and Build & Execute, C# Code Generator,
+  Desktop/Web UI, generation profiles/batch processing, and enterprise
+  capabilities — are planned/deferred and are documented in
+  `Docs/Ai/GENERATE_DYNAMIC_SQL_PRODUCT_ARCHITECTURE.md`.
